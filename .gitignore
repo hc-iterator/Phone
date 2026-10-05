@@ -1,0 +1,79 @@
+# ============================================================================
+# 目录整理（2026-09-28）
+#
+# 项目现在的布局：
+#   根目录      只放"人需要看的东西"：三本书 + README + 构建入口
+#   src/        自家源码（内核、驱动、PSRAM 诊断）
+#   third_party/第三方库（全部 vendored，不改或极少改）
+#   tools/      调试与构建脚本（含 tools/gdb_*.txt 这些【源文件】）
+#   debug_logs/ 所有"跑一次就覆盖"的日志 ← 整个目录不进版本库
+#   docs/       文档
+#   build/      编译产物
+#
+# 规矩：凡是"脚本每跑一次就重写"的文件，一律不进版本库。
+# 真正要留下的结论写进 docs/*.md（2026-10-04 文档化后：原 陷阱本/需求本/小本本 等均已改名为 docs/ 下的文档），或 tools/gdb_*.txt。
+# ============================================================================
+
+# 编译产物
+/build/
+
+# 合成数据自证产物（tools/make_tmds_testdata.py --selftest 每跑一次就重写）
+# 判据：脚本随时能重新生成 ⇒ 不进版本库（与上面"每跑一次就重写"的规矩一致）
+/build_test/
+
+# 构建立即产生的日志（tools\build.cmd 写在根目录）
+build_log.txt
+flash_log.txt
+git_log.txt
+_commit_msg.txt
+
+# 全部调试运行产物。整个目录忽略，省得每加一个脚本就要加一条规则。
+# 四个脚本（build.cmd / cycle.ps1 / frames.ps1 / psram_wt.ps1）的输出
+# 都已经改成写进这里，所以根目录不会再冒出日志。
+/debug_logs/
+
+# 到处都可能出现的临时捕获文件
+*.err
+*.out
+
+# 串口脚本偶尔会在根目录留下的东西（tools/serial_*.py）
+serial_*.txt
+
+# ============================================================================
+# libs/ —— 打板用的元件库与参考设计（2026-10-01 加）
+#
+# 为什么进版本库：用户要"回家也能取到"，而这是**取不到的上游**（有的要登录才能下）。
+# 为什么不算 third_party：那些是**编译进固件的代码**，这些是**画板资料**（二进制为主）。
+#
+# 体积已知：清理掉嵌套 .git 后约 6 MB（主要是 Altium 库 + Gerber + 照片）。
+# ============================================================================
+# 嵌套仓库残留（克隆时带的，已删；防止以后又出现）
+libs/**/.git/
+# Altium / KiCad 的自动生成缓存（体积大、会无意义变化）
+libs/**/fp-info-cache
+libs/**/*.kicad_prl
+
+# 独立子工程的构建产物（不该进版本库：会污染 diff、且多智能体并行时互相干扰）
+# 用 build*/ 通配，连同"验证档"目录一起覆盖（例：wboard_dvi/build_slow/ 是慢扫描档）
+probe_rp2040/build*/
+wboard_dvi/build*/
+core1_monitor/build*/
+# 采集下来的临时数据
+sampler_capture.txt
+cap_div*.txt
+probe_build.log
+wboard_build.log
+
+# ★ 2026-10-05 补（第三方只读报告 R6 指出、逐条 git ls-files 核实）：这些是"跑一次就重写"的
+#   采集包与日志，按 docs/工作守则.md 的硬规则【不进版本库】；此前 .gitignore 只写了 cap_div*，
+#   漏了 cap_d*/cap_gap_*/cap_merged* 与几个 .log，导致它们【真的被跟踪】。
+cap_d*.txt
+cap_gap_*.txt
+cap_merged_*.txt
+build_test.log
+flash_probe.log
+flash_test.log
+flashdut.log
+state.log
+ports.txt
+UsersChenAppDataLocalTempprobe_*.bin
