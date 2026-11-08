@@ -31,7 +31,8 @@ param(
   [int]$W = 0,
   [int]$H = 0,
   [int]$MonitorIndex = -1,
-  [switch]$Show
+  [switch]$Show,
+  [switch]$Force
 )
 
 $ErrorActionPreference = 'Stop'
@@ -64,6 +65,26 @@ public class WinPlace {
 }
 
 $handle = if ($Hwnd -match '^0x') { [IntPtr]([Convert]::ToInt64($Hwnd, 16)) } else { [IntPtr][int64]$Hwnd }
+
+# ── 保护名单：用户自己的窗口不许被搬到虚拟屏 ──────────────────────────────
+# 2026-11-08 事故：B 站视频窗跑到虚拟屏，用户"怎么开怎么关都看不到视频"。
+# 所以对这些进程，除非显式 -Force，一律拒绝往虚拟屏放（搬回主屏不受限）。
+$protectedProcs = @('哔哩哔哩', 'bilibili', '360se', 'Weixin', 'WeChat', 'DingTalk', 'explorer', 'msedge', 'chrome', 'firefox', 'SogouCloud', 'TextInputHost')
+if ($Virtual -and -not $Force) {
+  $procName = ''
+  try {
+    $p = Get-Process -Id (Get-Process | Where-Object { $_.MainWindowHandle -eq $handle }).Id -ErrorAction SilentlyContinue
+    $procName = $p.ProcessName
+  } catch { }
+  if (-not $procName) {
+    try { $procName = (Get-Process | Where-Object { $_.MainWindowHandle -eq $handle } | Select-Object -First 1).ProcessName } catch { }
+  }
+  if ($procName -and ($protectedProcs | Where-Object { $procName -ieq $_ })) {
+    [Console]::Error.WriteLine("[place] 拒绝把用户窗口（$procName）搬到虚拟屏；确需移动请加 -Force")
+    'refused=protected'
+    exit 6
+  }
+}
 
 # 目标屏
 $screens = [System.Windows.Forms.Screen]::AllScreens
@@ -114,5 +135,8 @@ if ($r.Left -ne $nx -or $r.Top -ne $ny) {
 }
 if ($Show) { [void][WinPlace]::ShowWindow($handle, 4) }   # SW_SHOWNOACTIVATE：显示但不抢焦点
 "placed hwnd=$($handle.ToInt64()) -> screen=$($target.DeviceName) rect=$($r.Left),$($r.Top) $($r.Right - $r.Left)x$($r.Bottom - $r.Top) show=$($Show.IsPresent)"
+
+
+
 
 
