@@ -73,12 +73,21 @@ $protectedProcs = @('哔哩哔哩', 'bilibili', '360se', 'Weixin', 'WeChat', 'Di
 if ($Virtual -and -not $Force) {
   $procName = ''
   try {
-    $p = Get-Process -Id (Get-Process | Where-Object { $_.MainWindowHandle -eq $handle }).Id -ErrorAction SilentlyContinue
-    $procName = $p.ProcessName
+    $tid = [uint32]0
+    # 用 GetWindowThreadProcessId 才是可靠的：MainWindowHandle 对非"主窗口"恒为 0，
+    # 2026-11-08 实测 B 站视频窗就属于这种 ⇒ 保护名单一度形同虚设。
+    if (-not ('PlaceGuard' -as [type])) {
+      Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public class PlaceGuard {
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+}
+"@
+    }
+    [void][PlaceGuard]::GetWindowThreadProcessId($handle, [ref]$tid)
+    if ($tid -gt 0) { $procName = (Get-Process -Id $tid -ErrorAction Stop).ProcessName }
   } catch { }
-  if (-not $procName) {
-    try { $procName = (Get-Process | Where-Object { $_.MainWindowHandle -eq $handle } | Select-Object -First 1).ProcessName } catch { }
-  }
   if ($procName -and ($protectedProcs | Where-Object { $procName -ieq $_ })) {
     [Console]::Error.WriteLine("[place] 拒绝把用户窗口（$procName）搬到虚拟屏；确需移动请加 -Force")
     'refused=protected'
@@ -135,6 +144,7 @@ if ($r.Left -ne $nx -or $r.Top -ne $ny) {
 }
 if ($Show) { [void][WinPlace]::ShowWindow($handle, 4) }   # SW_SHOWNOACTIVATE：显示但不抢焦点
 "placed hwnd=$($handle.ToInt64()) -> screen=$($target.DeviceName) rect=$($r.Left),$($r.Top) $($r.Right - $r.Left)x$($r.Bottom - $r.Top) show=$($Show.IsPresent)"
+
 
 
 
