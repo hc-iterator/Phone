@@ -77,11 +77,13 @@ if ($MonitorIndex -ge 0) {
   if ($nonPrimary) { $target = $nonPrimary | Sort-Object { $_.Bounds.X } -Descending | Select-Object -First 1 }
 }
 if ($null -eq $target) {
-  $nonPrimary = $screens | Where-Object { -not $_.Primary }
-  if ($nonPrimary) { $target = $nonPrimary | Sort-Object { $_.Bounds.X } -Descending | Select-Object -First 1 }
+  # 既不 -Virtual 也不 -MonitorIndex ⇒ **默认主屏**。
+  # 原来这里也去挑非主屏，导致"传 virtual:false 反而进了虚拟屏"（2026-11-08 实战踩到，
+  # 用户的 B 站视频窗被甩到 1920,0）。安全默认必须是"回到用户看得见的地方"。
+  $target = $screens | Where-Object { $_.Primary } | Select-Object -First 1
 }
 if ($null -eq $target) {
-  [Console]::Error.WriteLine('[place] 没有第二块屏（虚拟屏没起来？先跑 vdd.ps1 -Serve）')
+  [Console]::Error.WriteLine('[place] 找不到目标屏（连主屏都没有？）')
   exit 2
 }
 
