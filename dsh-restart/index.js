@@ -52,9 +52,17 @@ const EXPIRE_MS = 10 * 60_000;
 
 /**
  * 常驻审批岗：任何重启都必须通知这个对话并取得它的同意（用户 2026-10-31 要求）。
- * 写死 session id —— 对话标题是「重启审批员」。它不在线时靠 resolveAgent 唤醒。
+ * 本机适配（2026-10-25）：可绑定 —— 优先读 %LOCALAPPDATA%\dsh-restart\approval-session.txt，
+ * 其次 DSH_APPROVAL_SESSION，最后才回落到写死的 id。换对话不用改源码。
  */
-const APPROVAL_SESSION = 'session-a58366b8-c5f6-4d39-8cdb-bfda148d5cc2';
+const APPROVAL_SESSION = (() => {
+  try {
+    const p = path.join(process.env.LOCALAPPDATA || '', 'dsh-restart', 'approval-session.txt');
+    const id = String(fs.readFileSync(p, 'utf8')).trim();
+    if (id.startsWith('session-')) return id;
+  } catch { /* 没有绑定文件就用下面的 */ }
+  return process.env.DSH_APPROVAL_SESSION || 'session-a58366b8-c5f6-4d39-8cdb-bfda148d5cc2';
+})();
 
 /*
  * 2026-11-14 改进（采纳「Rain 那台」的交接建议）：
@@ -93,8 +101,12 @@ function approvalAlive(id) {
 }
 
 const PWSH = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe';
-const NODE = 'C:\\Program Files\\nodejs\\node.exe';
-const BIN = 'C:\\Users\\Chen\\AppData\\Roaming\\npm\\node_modules\\@deepseek-ai\\dsh\\lib\\bin.js';
+// 本机适配（2026-10-25）：这两个值绝不能写死。写死作者的 APPDATA 时，doer 会在
+// 杀掉宿主后去启动一个不存在的 bin.js —— 结果是"重启完再也回不来"。
+const NODE = process.execPath || 'C:\\Program Files\\nodejs\\node.exe';
+const BIN = (typeof process.argv[1] === 'string' && process.argv[1].endsWith('bin.js'))
+  ? process.argv[1]
+  : path.join(process.env.APPDATA || '', 'npm', 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js');
 
 // ── 纯函数（可单测） ────────────────────────────────────────────────────
 
@@ -458,6 +470,19 @@ export function apply(ctx) {
     return best;
   };
 
+  // 本机适配（2026-10-25）：判断审批岗是否真实存在（有活动 Agent，或磁盘上有会话目录）。
+  const approvalSessionExists = () => {
+    try {
+      if (hasAgent(APPROVAL_SESSION)) return true;
+      const home = process.env.DSH_HOME || path.join(os.homedir(), '.dsh');
+      const root = path.join(home, 'sessions');
+      for (const ws of fs.readdirSync(root, { withFileTypes: true })) {
+        if (!ws.isDirectory()) continue;
+        if (fs.existsSync(path.join(root, ws.name, APPROVAL_SESSION))) return true;
+      }
+    } catch { /* 查不到就当不存在 */ }
+    return false;
+  };
   const busySessions = (requester) => {    const union = new Set();
     let items = [];
     // 2026-10-31 实测：三轮重启请求都报"目标=0"，而目标会话当时明明在跑子 agent。
