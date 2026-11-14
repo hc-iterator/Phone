@@ -1,0 +1,2 @@
+.program jmp32
+    jmp 32

@@ -1,0 +1,20 @@
+{
+  "target": "claws_keepalive",
+  "builtAt": "2026-11-05T12:21:49.215Z",
+  "source": {
+    "branch": "deepseek_bunch",
+    "head": "094c1c1",
+    "subject": "feat(gui): 三级恢复(鼠标/焦点/输入法) + 启动不闪主屏(先隐藏再挪再显示)",
+    "dirty": true
+  },
+  "toolchain": {
+    "cmake": "v3.31.5",
+    "ninja": "v1.12.1",
+    "toolchain": "15_2_Rel1",
+    "picotool": "2.3.0",
+    "openocd": "0.12.0+dev"
+  },
+  "node": "v24.19.0",
+  "session": "session-53a240f5-b301-4e7d-83e9-0370c037f957",
+  "profile": "web"
+}

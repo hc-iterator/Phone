@@ -1,0 +1,3 @@
+.program outpc32
+    set x, 31
+    out pc, 5

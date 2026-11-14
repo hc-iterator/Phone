@@ -1,0 +1,2 @@
+# picocmd 的构建产物（沙箱内构建落在 build\，别让它进 git）
+build/

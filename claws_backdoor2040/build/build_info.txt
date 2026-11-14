@@ -1,0 +1,20 @@
+{
+  "target": "claws_backdoor2040",
+  "builtAt": "2026-11-03T13:21:22.308Z",
+  "source": {
+    "branch": "deepseek_bunch",
+    "head": "f0b0417",
+    "subject": "docs(gui): 用法速查一页纸（选层顺序、工具调用、必须校验、已知坑）",
+    "dirty": true
+  },
+  "toolchain": {
+    "cmake": "v3.31.5",
+    "ninja": "v1.12.1",
+    "toolchain": "15_2_Rel1",
+    "picotool": "2.3.0",
+    "openocd": "0.12.0+dev"
+  },
+  "node": "v24.19.0",
+  "session": "session-53a240f5-b301-4e7d-83e9-0370c037f957",
+  "profile": "web"
+}

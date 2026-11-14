@@ -1,0 +1,12 @@
+{"subject":"项目·Picocmd","attribute":"状态","value":"进行中：骨架（注册表+sys 命令+CMake）已派给 Worker Pico High2；设计定稿在 docs/项目-Picocmd设计.md","unit":null,"source":"2026-11-11 派单","confidence":"高","conflict":false}
+{"subject":"项目·管理员权限插件","attribute":"状态","value":"进行中：设计文档阶段（6 节：权限表/Service/state.json/重启两路/会话级设置页/并发失败），负责人 Worker_Pico_Max","unit":null,"source":"2026-11-11 派单","confidence":"高","conflict":false}
+{"subject":"项目·dsh-session-resume","attribute":"状态","value":"进行中：DSH 重启后自动继续上次在跑的会话；退出钩子写 state.json，启动延迟 20 秒自动唤醒；硬杀不处理；负责人 Worker_Pico_Low","unit":null,"source":"2026-11-11 派单","confidence":"高","conflict":false}
+{"subject":"项目·Bambu deps 编译","attribute":"状态","value":"进行中：计划任务 BambuDepsBuild，8 核限核+防休眠；日志 _third_party/BambuStudio_deps_build.log；已绕过 github.com 不可达（codeload 映射）","unit":null,"source":"2026-11-11 实测","confidence":"高","conflict":false}
+{"subject":"工具·panic-black","attribute":"用途与位置","value":"Ctrl+Q 立即全屏纯黑(#000000)、Esc 关闭；tools/gui/panic-black.ps1；快速隐藏屏幕用","unit":null,"source":"tools/gui/panic-black.ps1","confidence":"高","conflict":false}
+{"subject":"工具·keep-awake","attribute":"用途与位置","value":"编译/长任务期间阻止系统休眠（SetThreadExecutionState，默认 240 分钟自动解除）；tools/keep-awake.ps1","unit":null,"source":"tools/keep-awake.ps1","confidence":"高","conflict":false}
+{"subject":"工具·pin-cores","attribute":"用途与位置","value":"每 5 秒把 msbuild/cl/cmake 绑到前 N 个逻辑核并降为 BelowNormal；默认 8 核（12 线程机器）；tools/pin-cores.ps1","unit":null,"source":"tools/pin-cores.ps1","confidence":"高","conflict":false}
+{"subject":"环境·桌面图标异常","attribute":"根因与修复","value":"AutoCAD 的 AcSignIcon.dll 注册角标 ShellIconOverlayIdentifiers 抢首位，给所有快捷方式盖绿勾；已删该注册项（AutoCAD 功能不受影响），复发需再删或加守卫","unit":null,"source":"2026-11-11 实测","confidence":"高","conflict":false}
+{"subject":"环境·死链接","attribute":"清单","value":"D 盘拔出后遗留：speech-to-text(已修)、.pnpm-store(已修)、dsh-runtimes(未修)；Watt Toolkit 的 hosts 规则(已注释246行)","unit":null,"source":"2026-11-11 实测","confidence":"高","conflict":false}
+{"subject":"项目治理","attribute":"入库要求","value":"用户要求：凡是项目（含临时工具/脚本）都要进项目库，记录状态、负责人、位置","unit":null,"source":"用户 2026-11-11 指示","confidence":"高","conflict":false}
+{"subject":"方案·dsh-stall-guard","attribute":"提案","value":"插件：每 60 秒扫描 status=running 但会话文件 15 分钟未写的会话，调 agent.cancel 收尾并记日志；治"回合卡死永不回 idle"的根因（LLM 流无超时）；尚未实现","unit":null,"source":"2026-11-11 讨论","confidence":"中","conflict":false}
+{"subject":"方案·dsh-elevate","attribute":"提案","value":"自动提权插件：弹 UAC 后用合成按键确认（本机 PromptOnSecureDesktop=0，实测可行），配白名单+审计+默认关闭；尚未实现","unit":null,"source":"2026-11-11 实验","confidence":"中","conflict":false}

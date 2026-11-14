@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "ClawsTerm 桥接",
+    "description": "把手机上传的消息投递到当前会话，并把回答写入画面帧。"
+  }
+}

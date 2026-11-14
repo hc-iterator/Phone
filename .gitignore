@@ -77,3 +77,24 @@ flashdut.log
 state.log
 ports.txt
 UsersChenAppDataLocalTempprobe_*.bin
+
+# 2026-11-13：这些是本地工具链/大二进制，不入库（合计 8GB+）
+tools/android/sdk/
+tools/android/jdk/
+tools/android/jdk*.zip
+tools/android/gecko-libs/
+tools/android/cmdline-tools/
+tools/android/cmdline-tools.zip
+tools/android/platform-*.zip
+tools/clawsgo/re/
+.gui-captures/
+*.obj
+up*.bin
+
+# 2026-11-13 追加：安卓构建产物与语料，单个体积过大
+tools/android/*.zip
+tools/android/*.apkz
+tools/android/out/
+tools/android/dsh_orig/
+tools/android/icon/
+tools/clawsgo/strings.jsonl

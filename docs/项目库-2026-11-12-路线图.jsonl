@@ -1,0 +1,6 @@
+{"subject":"路线图·主链","attribute":"结构","value":"主链 PicoPhone；支线1 PicoCmd(高,1h) 支线2 PSRAM(极高,1h) 支线3 HDMI2(高) 支线4 内核缝合(高) 支线5 打板(中,设计→嘉立创→测试修改)；支线4/5 前置未满足","unit":null,"source":"手稿照片 2026-11-12 18:55","confidence":"高","conflict":false}
+{"subject":"路线图·已完成","attribute":"清单","value":"SD卡 SPI/SDIO、PSRAM 随机读写、SPI屏 ILI9488、系统设计、项目规划 —— 均已完成","unit":null,"source":"手稿照片 2026-11-12","confidence":"高","conflict":false}
+{"subject":"路线图·支线A 云主机","attribute":"任务","value":"支线1 惰性维持/反向唤醒(中,1h)；支线2 聊天记录同步/长线稳定运行(前置未满足)；已完成：定向 ClawsGO(找到信道、安装环境)、手机软件初探","unit":null,"source":"手稿照片 2026-11-12","confidence":"高","conflict":false}
+{"subject":"路线图·支线B 电脑预埋Pico","attribute":"任务","value":"支线1 焊接元件(高,1h)；支线2 实测代码(前置未满足)；支线3 3D打印外壳与WiFi反射天线","unit":null,"source":"手稿照片 2026-11-12","confidence":"高","conflict":false}
+{"subject":"设计·WiFi反射天线","attribute":"方案","value":"在3D打印外壳上加45°金属反射片（铜/铝/锡纸/不锈钢），把信号反射改变方向、增强强度、屏蔽干扰；实际硬件为 WaveShare RP2350B Plus W","unit":null,"source":"手稿照片 2026-11-12 18:56","confidence":"中","conflict":false}
+{"subject":"设计·机箱","attribute":"草图要素","value":"俯视布局含：风扇、电源、内存、CPU+散热器+风扇、USB、M.2、显卡、HDD、Pico（嵌入式监守）","unit":null,"source":"手稿照片 2026-11-12","confidence":"高","conflict":false}

@@ -1,0 +1,5 @@
+.program three_wrap
+    set pins, 1
+    set pins, 0
+    nop
+.wrap

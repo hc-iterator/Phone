@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>CludeDSH</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; height: 100%; background: #0f1114; color: #e6e6e6;
+    font: 15px/1.55 -apple-system, "Segoe UI", "Noto Sans SC", sans-serif; }
+  #wrap { display: flex; flex-direction: column; height: 100%; }
+  header { padding: 12px 16px; font-weight: 600;
+    border-bottom: 1px solid #23262b; display: flex; justify-content: space-between; align-items: center; }
+  #state { font-weight: 400; font-size: 12px; color: #8b939e; }
+  #log { flex: 1; overflow-y: auto; padding: 14px 16px 96px; }
+  .msg { margin: 0 0 12px; padding: 10px 13px; border-radius: 12px; max-width: 92%;
+    white-space: pre-wrap; word-break: break-word; }
+  .in  { background: #1b1f25; border: 1px solid #262b33; }
+  .out { background: #1e3a5f; margin-left: auto; }
+  .meta { font-size: 11px; color: #78818c; margin-bottom: 4px; }
+  footer { position: fixed; left: 0; right: 0; bottom: 0; padding: 10px 12px calc(10px + env(safe-area-inset-bottom));
+    background: #14171c; border-top: 1px solid #23262b; display: flex; gap: 8px; align-items: center; }
+  input[type=text] { flex: 1; padding: 11px 13px; border-radius: 10px; border: 1px solid #2c313a;
+    background: #0c0e11; color: #eee; font-size: 15px; }
+  button { padding: 11px 15px; border-radius: 10px; border: 0; background: #2b6cb0; color: #fff;
+    font-size: 15px; font-weight: 600; }
+  #plus, #send { flex: 0 0 auto; width: 42px; height: 42px; padding: 0; border-radius: 12px;
+    font-size: 20px; line-height: 42px; text-align: center; }
+  #plus { background: #23272e; color: #cfd6de; }
+  #send { background: #2b6cb0; color: #fff; font-size: 17px; }
+  input[type=text] { flex: 1 1 auto; min-width: 0; }
+  button:active { opacity: .75; }
+  .file { font-size: 12px; color: #8fb4dd; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <header><span>CludeDSH</span><span id="state">待连接</span></header>
+  <div id="log"></div>
+  <footer>
+    <button id="plus">＋</button>
+    <input id="text" type="text" placeholder="给云端发消息…" autocomplete="off">
+    <button id="send">↑</button>
+    <input id="picker" type="file" style="display:none">
+  </footer>
+</div>
+<script>
+  const log = document.getElementById('log');
+  const state = document.getElementById('state');
+  const input = document.getElementById('text');
+  const picker = document.getElementById('picker');
+
+  function add(cls, text, meta) {
+    const el = document.createElement('div');
+    el.className = 'msg ' + cls;
+    if (meta) {
+      const m = document.createElement('div');
+      m.className = 'meta';
+      m.textContent = meta;
+      el.appendChild(m);
+    }
+    el.appendChild(document.createTextNode(text));
+    log.appendChild(el);
+    log.scrollTop = log.scrollHeight;
+  }
+
+  window.setStatus = (s) => { state.textContent = s; };
+  window.pushIncoming = (text, meta) => { add('in', text, meta || '云端'); };
+
+  document.getElementById('send').onclick = () => {
+    const v = input.value.trim();
+    if (!v) return;
+    add('out', v, '你');
+    input.value = '';
+    if (window.ClawsTerm) window.ClawsTerm.send(v);
+  };
+  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') document.getElementById('send').click(); });
+
+  document.getElementById('plus').onclick = () => picker.click();
+  picker.onchange = () => {
+    const f = picker.files[0];
+    if (!f) return;
+    add('out', '⟨' + f.name + '⟩', '上传');
+    const fr = new FileReader();
+    fr.onload = () => {
+      const b64 = String(fr.result).split(',')[1] || '';
+      if (window.ClawsTerm) window.ClawsTerm.upload(f.name, b64);
+    };
+    fr.readAsDataURL(f);
+    picker.value = '';
+  };
+</script>
+</body>
+</html>
+

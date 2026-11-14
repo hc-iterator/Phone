@@ -1,0 +1,8 @@
+- insert:
+    - id: clawsterm-bridge
+      name: '@local/clawsterm-bridge'
+      config:
+        inbox: ''
+        frame: '/tmp/vmodem_in.bin'
+        sessionId: ''
+        intervalMs: 700

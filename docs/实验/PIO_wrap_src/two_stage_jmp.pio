@@ -1,0 +1,12 @@
+.program two_stage_jmp
+.wrap_target
+    set pins, 1
+    set pins, 0
+    nop
+    jmp stage_b
+stage_b:
+    set pins, 1
+    set pins, 0
+    nop
+    jmp 0
+.wrap

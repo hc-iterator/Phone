@@ -1,0 +1,2 @@
+.program jmp31
+    jmp 31

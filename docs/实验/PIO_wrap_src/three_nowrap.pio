@@ -1,0 +1,4 @@
+.program three_nowrap
+    set pins, 1
+    set pins, 0
+    nop

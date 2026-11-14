@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  LawnCPP 编译用属性文件（不改动工程本身）
+  用法：
+    MSBuild PlantsVsZombies.sln /t:Build /p:Configuration=Release /p:Platform=x86 ^
+      /p:ForceImportBeforeCppTargets="<本文件绝对路径>" /m
+  作用：
+    1) /source-charset:utf-8 /execution-charset:gbk —— 源码已由 GB2312 转 UTF-8 且无 BOM，
+       不加会报 C2001「常量中有换行符」/ C1057 / C1071。
+    2) WholeProgramOptimization=false —— 关闭 Release 默认的 /GL（全程序优化）。
+       该工程的 Release + /GL 会偶发读不到 compiled\reanim\*.compiled，启动即弹
+       "missing resource ..."。关闭 /GL 后 3/3 次启动正常。
+-->
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <AdditionalOptions>/source-charset:utf-8 /execution-charset:gbk %(AdditionalOptions)</AdditionalOptions>
+      <WholeProgramOptimization>false</WholeProgramOptimization>
+    </ClCompile>
+  </ItemDefinitionGroup>
+</Project>

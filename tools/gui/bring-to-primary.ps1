@@ -149,6 +149,8 @@ function Check-Once {
   # 关键判据：光标在任务栏上 ⇒ 用户刚点了任务栏图标
   if (-not [Bring]::CursorOnTaskbar()) { return $null }
   $title = [Bring]::Title($fg)
+  # 无标题的壳窗口不动（2026-11-08 实测它搬过两个空标题窗口，属于误伤）
+  if ([string]::IsNullOrWhiteSpace($title)) { return $null }
   if ([Bring]::MoveToPrimary($fg, $primaryRect)) {
     return "bring: 0x$($fg.ToInt64().ToString('X')) [$title]"
   }
@@ -175,3 +177,4 @@ while ($true) {
   }
   Start-Sleep -Milliseconds $IntervalMs
 }
+

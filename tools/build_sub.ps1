@@ -60,6 +60,8 @@ switch ($Project) {
     'probe_rp2040'  { $platform = 'rp2040';       $board = 'pico';                       $exe = 'probe_rp2040' }
     'wboard_dvi'    { $platform = 'rp2350-arm-s'; $board = 'waveshare_rp2350_plus_16mb'; $exe = 'dvi_min' }
     'core1_monitor' { $platform = 'rp2040';       $board = 'pico';                       $exe = 'core1_monitor' }
+    'claws_keepalive' { $platform = 'rp2350-arm-s'; $board = 'waveshare_rp2350b_plus_w'; $exe = 'claws_keepalive' }
+    'claws_backdoor2040' { $platform = 'rp2040'; $board = 'pico'; $exe = 'backdoor2040' }
     default         { Write-Host "未知工程 '$Project'" -ForegroundColor Red; exit 1 }
 }
 if (-not (Test-Path "$Project\CMakeLists.txt")) { Write-Host "找不到 $Project\CMakeLists.txt" -ForegroundColor Red; exit 1 }

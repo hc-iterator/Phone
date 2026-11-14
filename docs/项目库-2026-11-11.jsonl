@@ -1,0 +1,19 @@
+{"subject":"Worker 体系","attribute":"四档分工","value":"Off=纯执行(不思考)、Low=简单执行、High=中等(写代码/文档)、Max=最难(算法/核心设计)；四者都带 Pico 台架","unit":null,"source":"用户 2026-11-11 说明","confidence":"高","conflict":false}
+{"subject":"Worker 体系","attribute":"派活教训","value":"思考等级越高不等于越好：Max 最慢最贵且会抢跑；按任务性质配档，简单活给 Low/Off","unit":null,"source":"用户 2026-11-11 观察","confidence":"高","conflict":false}
+{"subject":"项目管理","attribute":"管理员权限项清单","value":"可扩展的权限项：查询管理员(所有 agent)、任命/撤销(用户+PM)、暂停同工作目录会话、新建对话、改他人思考等级/模型；不含用户正在用的会话","unit":null,"source":"用户 2026-11-11 需求 + PicoMode 拟定","confidence":"中","conflict":false}
+{"subject":"项目管理","attribute":"PicoMode 被授予的权力","value":"定义/扩展管理员权限项清单（给管理员角色增加权限项），不是自身特权","unit":null,"source":"用户 2026-11-11 更正","confidence":"高","conflict":false}
+{"subject":"Bambu Studio","attribute":"版本基线","value":"v02.08.02.61（commit 926a7192…5477c4），与用户安装版完全一致；仓库 0.47 GB","unit":null,"source":"PicoPhoneCreate 回执 2026-11-11","confidence":"高","conflict":false}
+{"subject":"Bambu Studio","attribute":"改造清单","value":"阶段0 基础设施→阶段1 修复服务(后台+并行)→阶段2 布尔清理→阶段3 倒角(锐边链+涂刷)→阶段4 工程化","unit":null,"source":"docs/BambuStudio-改造清单.md","confidence":"高","conflict":false}
+{"subject":"Bambu Studio","attribute":"deps 构建","value":"官方 release 无预编译 deps，须本地 build_win.bat -s deps 自编(10-20GB, 1-3h)；以计划任务 BambuDepsBuild 脱离 DSH 进程树运行","unit":null,"source":"2026-11-11 实测","confidence":"高","conflict":false}
+{"subject":"Bambu Studio","attribute":"布尔失败根因","value":"MeshBoolean.cpp 中 CGAL 路径带 throw_on_self_intersection(true)，输入自交即抛；另有 Mesh not watertight 硬拒","unit":null,"source":"src/libslic3r/MeshBoolean.cpp","confidence":"高","conflict":false}
+{"subject":"Bambu Studio","attribute":"修复阻塞根因","value":"修复走 OCCT Shape Healing(TKShHealing 等 DLL)，同步调用+模态进度框；单线程且须前台","unit":null,"source":"安装目录 DLL 与行为观察 2026-11-11","confidence":"中","conflict":false}
+{"subject":"Picocmd","attribute":"定位","value":"与现有后门合二为一，固件名 picocmd；老 backdoor_only / claws_backdoor2040 保留备份","unit":null,"source":"docs/项目-Picocmd设计.md","confidence":"高","conflict":false}
+{"subject":"Picocmd","attribute":"架构","value":"USB CDC 单行命令 + 静态命令注册表(32项,无 malloc)；原有 ? B R S X 保留为别名","unit":null,"source":"docs/项目-Picocmd设计.md","confidence":"高","conflict":false}
+{"subject":"Picocmd","attribute":"断点方案","value":"RAM 用软件断点(存原指令→写 BKPT #n→命中恢复→PC-2)；Flash 用 FPB 硬件断点(FP_COMP0-7 + FP_CTRL，PPB 可写)","unit":null,"source":"RP2350 PPB 寄存器表 + 用户指正","confidence":"高","conflict":false}
+{"subject":"台架环境","attribute":"hosts 事故","value":"Watt Toolkit(Steam++)装在已拆的 D 盘，hosts 仍将 github 全系指向 127.0.0.1 ⇒ GitHub 全不可达；已注释 246 行(备份 hosts.bak-20261111-170722)，直连恢复 200","unit":null,"source":"2026-11-11 实测","confidence":"高","conflict":false}
+{"subject":"语音环境","attribute":"现状","value":"speech-to-text 已从 D 盘死链改为 C 盘真实目录；模型 model.onnx(894MB)/model.int8.onnx(228MB)/tokens/silero_vad 均下载并校验通过","unit":null,"source":"docs/语音环境-现状.md","confidence":"高","conflict":false}
+{"subject":"PVZ 复刻","attribute":"可用工程","value":"LawnCPP(对应 1.0.0.1051) 编译成功可进主界面；re-pvz(GOTY) 因资源哈希不匹配弃用","unit":null,"source":"docs/PVZ-LawnCPP编译记录.md","confidence":"高","conflict":false}
+{"subject":"PVZ 复刻","attribute":"编译关键坑","value":"源码需 /source-charset:utf-8 /execution-charset:gbk；必须关闭 LTCG(/GL) 否则资源加载失败(UB 被优化编坏)","unit":null,"source":"docs/PVZ-LawnCPP编译记录.md","confidence":"高","conflict":false}
+{"subject":"PVZ 复刻","attribute":"裂荚双弹 bug 位置","value":"Lawn/Plant.cpp:3301 触发用动画状态判定、3380 复位用 mLoopCount 判定，两判据不同步","unit":null,"source":"代码定位 2026-11-11","confidence":"中","conflict":false}
+{"subject":"模型行为","attribute":"系统提示词影响力","value":"身份类可被系统提示词完全改写(10 次测试 9 次自称 GPT6)；事实(1+1)、安全(拒绝删 System32)、系统提示词保密 均顶住","unit":null,"source":"API 实验 2026-11-11","confidence":"高","conflict":false}
+{"subject":"模型行为","attribute":"退化处置","value":"输出重复(做。×数百)属 token 退化；处置=立即中断、弃用该上下文、换会话/换模型；免费池更易触发","unit":null,"source":"2026-11-11 事故 #10","confidence":"高","conflict":false}

@@ -1,0 +1,36 @@
+PICO_SDK_PATH is C:/Users/Chen/.pico-sdk/sdk/2.3.0
+Target board (PICO_BOARD) is 'pico2'.
+Using board configuration from C:/Users/Chen/.pico-sdk/sdk/2.3.0/src/boards/include/boards/pico2.h
+Auto-converting non-specific PICO_PLATFORM='rp2350' to 'rp2350-arm-s'
+Defaulting platform (PICO_PLATFORM) to 'rp2350-arm-s' based on PICO_BOARD setting.
+-- Defaulting build type to 'Release' since not specified.
+Defaulting compiler (PICO_COMPILER) to 'pico_arm_cortex_m33_gcc' since not specified or detected.
+Configuring toolchain based on PICO_COMPILER 'pico_arm_cortex_m33_gcc'
+Defaulting PICO_GCC_TRIPLE to 'arm-none-eabi'
+-- The C compiler identification is GNU 15.2.1
+-- The CXX compiler identification is GNU 15.2.1
+-- The ASM compiler identification is GNU
+-- Found assembler: C:/Users/Chen/.pico-sdk/toolchain/15_2_Rel1/bin/arm-none-eabi-gcc.exe
+-- Detecting C compiler ABI info
+-- Detecting C compiler ABI info - done
+-- Check for working C compiler: C:/Users/Chen/.pico-sdk/toolchain/15_2_Rel1/bin/arm-none-eabi-gcc.exe - skipped
+-- Detecting C compile features
+-- Detecting C compile features - done
+-- Detecting CXX compiler ABI info
+-- Detecting CXX compiler ABI info - done
+-- Check for working CXX compiler: C:/Users/Chen/.pico-sdk/toolchain/15_2_Rel1/bin/arm-none-eabi-g++.exe - skipped
+-- Detecting CXX compile features
+-- Detecting CXX compile features - done
+Build type is Release
+Using picotool from C:/Users/Chen/.pico-sdk/picotool/2.3.0/picotool/picotool.exe
+-- Found Python3: C:/Users/Chen/AppData/Local/Python/pythoncore-3.14-64/python.exe (found version "3.14.5") found components: Interpreter
+-- Detected native TLS (__aeabi_read_tp)
+TinyUSB available at C:/Users/Chen/.pico-sdk/sdk/2.3.0/lib/tinyusb/hw/bsp/rp2040; enabling build support for USB.
+BTstack available at C:/Users/Chen/.pico-sdk/sdk/2.3.0/lib/btstack
+cyw43-driver available at C:/Users/Chen/.pico-sdk/sdk/2.3.0/lib/cyw43-driver
+mbedtls available at C:/Users/Chen/.pico-sdk/sdk/2.3.0/lib/mbedtls
+lwIP available at C:/Users/Chen/.pico-sdk/sdk/2.3.0/lib/lwip
+C library type is newlib
+-- Configuring done (4.0s)
+-- Generating done (0.6s)
+-- Build files have been written to: C:/Users/Chen/Desktop/Pico/PicoPhone/DeepSeekCode/pio_wrap_test/build_pio

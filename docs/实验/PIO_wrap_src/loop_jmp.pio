@@ -1,0 +1,6 @@
+.program loop_jmp
+.wrap_target
+    set pins, 1
+    set pins, 0
+    jmp 0
+.wrap
