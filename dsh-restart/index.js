@@ -239,6 +239,16 @@ function scheduleRestart() {
     // 只排到 2099（永不自触发），紧接着 /run 一次，doer 跑完自删 ⇒ 结构上不可能出现第二次。
     execFileSync('schtasks', ['/create', '/tn', TASK, '/tr', 'wscript.exe //B //Nologo ' + VBS,
       '/sc', 'once', '/sd', '2099/12/31', '/st', '23:59', '/f'], { encoding: 'utf8', timeout: 20000, windowsHide: true });
+    // 2026-11-15 实测：schtasks 建出来的任务默认 DisallowStartIfOnBatteries=true，
+    // 笔记本一旦在电池供电，任务就一直 Queued、永远不执行 —— 用户看到的是"点了重启，一次都没重启"。
+    // 这里把两条电池限制关掉（尽力而为：失败不阻断，后面还有 /run）。
+    try {
+      execFileSync(PWSH, ['-NoProfile', '-NonInteractive', '-Command',
+        "$s=(Get-ScheduledTask -TaskName '" + TASK + "').Settings;" +
+        '$s.DisallowStartIfOnBatteries=$false;$s.StopIfGoingOnBatteries=$false;' +
+        "Set-ScheduledTask -TaskName '" + TASK + "' -Settings $s | Out-Null"], { encoding: 'utf8', timeout: 20000, windowsHide: true });
+      log('battery restrictions cleared');
+    } catch (e) { log('clear battery restrictions failed: ' + (e && e.message ? e.message : String(e))); }
     execFileSync('schtasks', ['/run', '/tn', TASK], { encoding: 'utf8', timeout: 20000, windowsHide: true });
     log('scheduled: schtasks 2099 + run once');
     return { ok: true };
