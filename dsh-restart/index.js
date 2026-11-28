@@ -677,6 +677,9 @@ export function apply(ctx) {
       const next = Object.assign({}, st, {
       phase: 'committed',
       tokenUsed: true,
+      // 2026-11-28：记下"这一次"提交的时刻。回放时用它挡住【上一次重启留下的旧结果文件】
+      // —— 否则新宿主会拿上一轮的 oldPid/newPid 发一条"重启完成"，用户看到过期 pid。
+      committedAt: new Date().toISOString(),
       // 「重启完成」不必再告诉重启审批员：它已经投过票、也知道自己批的是什么。
       // 每重启一次就给它推一条"重启完成"是纯噪声（用户 2026-10-31 明确要求去掉）。
       pendingNotify: st.targets.concat(st.requester).filter((id) => id && id !== approvalSession()),
@@ -803,13 +806,27 @@ export function apply(ctx) {
   // 重启后回放：把「重启完成」告诉所有被通知者 + 发起者
   // 2026-10-31：原来只在挂载后 5 秒试一次。实测重启完成时各会话可能还没「活」过来，
   // relay 查不到 Agent ⇒ 通知永远送不到（用户："看来消息没有送达啊"）。
-  // ⇒ 改成 5s / 20s / 45s 三次重试，**送成功了才清 pendingNotify**，失败留着下次再试。
+  // ⇒ 改成 5s / 20s / 45s / 70s / 100s 五次重试，**送成功了才清 pendingNotify**。
+  // 2026-11-28 补：只用【本次重启之后写的】结果文件。
+  // 旧实现只要 result.json 存在就用它 ⇒ 连续两次重启时，第二次会读到上一次的结果，
+  // 发出一条 oldPid/newPid 都是过去的"重启完成"（用户实测看到过期 pid）。
   const replay = (attempt) => {
     const st = readState();
     if (!st || st.phase !== 'committed' || !Array.isArray(st.pendingNotify) || st.pendingNotify.length === 0) return;
-    let res = null;
-    try { res = JSON.parse(fs.readFileSync(RESULT, 'utf8')); } catch (e) { res = null; }
-    const summary = res ? '重启完成：旧 pid ' + res.oldPid + ' → 新 pid ' + res.newPid + '，监听=' + res.up : '重启完成（未读到结果文件）';
+    let res = null; let resMtime = 0;
+    try { res = JSON.parse(fs.readFileSync(RESULT, 'utf8')); resMtime = fs.statSync(RESULT).mtimeMs; } catch (e) { res = null; }
+    const committedAt = Date.parse(st.committedAt || st.approvedAt || st.at || 0) || 0;
+    if (!res || resMtime <= committedAt) {
+      // 结果文件还没被这一次的 doer 写出来 —— 等下一轮，绝不能拿旧结果充数
+      log('replay#' + attempt + ' 结果未就绪（mtime=' + new Date(resMtime).toISOString() + ' ≤ committedAt=' + new Date(committedAt).toISOString() + '），等下一轮');
+      if (attempt < 5) {
+        const wait = [15000, 25000, 25000, 30000][attempt - 1] || 30000;
+        const t = setTimeout(() => replay(attempt + 1), wait);
+        try { t.unref(); } catch {}
+      }
+      return;
+    }
+    const summary = '重启完成：旧 pid ' + res.oldPid + ' → 新 pid ' + res.newPid + '，监听=' + res.up;
     const still = [];
     for (const sid of st.pendingNotify) {
       if (sid === approvalSession()) continue; // 审批员不收「重启完成」；见 writeState 处的说明
@@ -819,8 +836,9 @@ export function apply(ctx) {
     log('replay#' + attempt + ' pending=' + st.pendingNotify.length + ' 未送达=' + still.length);
     if (still.length === 0) {
       writeState(Object.assign({}, st, { phase: 'done', pendingNotify: [] }));
-    } else if (attempt < 3) {
-      const t = setTimeout(() => replay(attempt + 1), attempt === 1 ? 15000 : 25000);
+    } else if (attempt < 5) {
+      const wait = [15000, 25000, 25000, 30000][attempt - 1] || 30000;
+      const t = setTimeout(() => replay(attempt + 1), wait);
       try { t.unref(); } catch {}
     }
   };
