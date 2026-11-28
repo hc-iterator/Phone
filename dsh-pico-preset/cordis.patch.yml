@@ -195,3 +195,13 @@
               python: C:\Users\Rain\.pico-sdk\python\3.12.15\python.exe
               # 2026-10-18：让 pico_git 用工作区内那份 token（沙箱里读不到  外的东西更方便）
               gitTokenFile: C:\Users\Chen\Desktop\Pico\PicoPhone\dsh-plugins\.certs\git-token
+          # 2026-11-28：本机插件试用批次（不是 bundle，只能靠预设行挂载）。
+          # 验完决定去留：留着就补说明，不用就整行删掉。
+          - id: working-state
+            name: '@local/dsh-working-state'
+          - id: blank-reaper
+            name: '@local/dsh-blank-reaper'
+          - id: timer
+            name: '@local/dsh-timer'
+          - id: search
+            name: '@local/dsh-search'
