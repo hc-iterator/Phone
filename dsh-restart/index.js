@@ -803,13 +803,24 @@ export function apply(ctx) {
   }, 30000);
   try { timer.unref(); } catch {}
 
-  // 重启后回放：把「重启完成」告诉所有被通知者 + 发起者
-  // 2026-10-31：原来只在挂载后 5 秒试一次。实测重启完成时各会话可能还没「活」过来，
-  // relay 查不到 Agent ⇒ 通知永远送不到（用户："看来消息没有送达啊"）。
-  // ⇒ 改成 5s / 20s / 45s / 70s / 100s 五次重试，**送成功了才清 pendingNotify**。
-  // 2026-11-28 补：只用【本次重启之后写的】结果文件。
-  // 旧实现只要 result.json 存在就用它 ⇒ 连续两次重启时，第二次会读到上一次的结果，
-  // 发出一条 oldPid/newPid 都是过去的"重启完成"（用户实测看到过期 pid）。
+  // ───────────────────────────────────────────────────────────────────────
+  // 【已合并到 dsh-session-resume】2026-11-28
+  //
+  // 这里原本是"重启完成后回放通知"（下面整块保留为注释，随时可回滚）。
+  // 为什么停用：同一次重启，`dsh-session-resume` 会发【自动恢复】唤醒会话，
+  // 本插件又发【重启完成】再唤醒一次 ⇒ 用户连续收到两轮（"双层回执"）。
+  //
+  // 现在的分工：
+  //   · 本插件只负责：调度重启、写 result.json（oldPid/newPid/up）、
+  //     在 state.json 里留 pendingNotify / targets / requester / committedAt。
+  //   · 发送全交给 resume：它把「自动恢复」与「重启结果」取并集，合成
+  //     **一条 steer**，正文里带上 pid 变化。
+  //   · resume 投递成功后，负责把本插件的 state 置 phase='done' 并清空 pendingNotify。
+  //
+  // 如果哪天要恢复本插件的自主通知：解注释下面的代码即可，但务必同时关掉
+  // resume 里的合并投递，否则又回到双唤醒。
+  // ───────────────────────────────────────────────────────────────────────
+  /*
   const replay = (attempt) => {
     const st = readState();
     if (!st || st.phase !== 'committed' || !Array.isArray(st.pendingNotify) || st.pendingNotify.length === 0) return;
@@ -829,8 +840,8 @@ export function apply(ctx) {
     const summary = '重启完成：旧 pid ' + res.oldPid + ' → 新 pid ' + res.newPid + '，监听=' + res.up;
     const still = [];
     for (const sid of st.pendingNotify) {
-      if (sid === approvalSession()) continue; // 审批员不收「重启完成」；见 writeState 处的说明
-      const r = relay(sid, 'notice', summary, st.requester, 'turn'); // 重启结果：排到下一回合，不打断
+      if (sid === approvalSession()) continue; // 审批员不收「重启完成」
+      const r = relay(sid, 'notice', summary, st.requester, 'turn');
       if (!r.ok) still.push(sid);
     }
     log('replay#' + attempt + ' pending=' + st.pendingNotify.length + ' 未送达=' + still.length);
@@ -844,6 +855,7 @@ export function apply(ctx) {
   };
   const replayTimer = setTimeout(() => replay(1), 5000);
   try { replayTimer.unref(); } catch {}
+  */
 
   // 用户命令：/restartdsh（0 延时、不走表决）
   try {
