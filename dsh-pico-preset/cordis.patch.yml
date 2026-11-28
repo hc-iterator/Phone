@@ -190,5 +190,8 @@
             name: dsh-picophone
             config:
               profileName: web
+              # 本机适配（2026-11-20）：PATH 上第一个 python 是商店存根
+              # （WindowsApps\python.exe，版本 0.0.0.0，不出任何输出）⇒ 指到便携版。
+              python: C:\Users\Rain\.pico-sdk\python\3.12.15\python.exe
               # 2026-10-18：让 pico_git 用工作区内那份 token（沙箱里读不到  外的东西更方便）
               gitTokenFile: C:\Users\Chen\Desktop\Pico\PicoPhone\dsh-plugins\.certs\git-token
