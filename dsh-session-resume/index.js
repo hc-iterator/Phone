@@ -67,6 +67,86 @@ export function log(msg) {
   } catch {}
 }
 
+// ── 与 dsh-restart 的合并投递（2026-11-28 用户裁定） ─────────────────────
+//
+// 背景：一次重启会同时触发两边的"唤醒"——
+//   · 本插件发【自动恢复】（因为该会话有未完成回合）；
+//   · dsh-restart 发【重启完成】（因为它在待通知名单里）。
+// 结果用户被叫两次（"双层回执"）。
+//
+// 裁定：**唤醒条件取并集，只发一条 steer**，正文里带 pid 变化。
+//   · 本插件成为唯一投递方（dsh-restart 的 replay 已停用，代码留注释）；
+//   · 消息按"为什么唤醒"分三种正文（见 mergedText）；
+//   · 投递成功后，把 dsh-restart 的 state.json 里对应条目删掉，全清则置 phase='done'。
+//
+// 契约（dsh-restart 那边只写不读）：
+//   %TEMP%\dsh_restart\state.json   { phase, requester, targets, pendingNotify, committedAt }
+//   %TEMP%\dsh_restart\result.json  { oldPid, newPid, up, at }
+export function restartDir() {
+  return path.join(os.tmpdir(), 'dsh_restart');
+}
+export function restartStatePath() {
+  return path.join(restartDir(), 'state.json');
+}
+export function restartResultPath() {
+  return path.join(restartDir(), 'result.json');
+}
+
+/** 读 dsh-restart 的待通知名单；没有 / 不是 committed / 太旧 ⇒ null。 */
+export function readRestartPending(now = Date.now(), maxAgeMs = 30 * 60 * 1000) {
+  let st;
+  try { st = JSON.parse(fs.readFileSync(restartStatePath(), 'utf8')); } catch { return null; }
+  if (!st || st.phase !== 'committed') return null;
+  if (!Array.isArray(st.pendingNotify) || st.pendingNotify.length === 0) return null;
+  const at = Date.parse(st.committedAt || st.approvedAt || st.at || 0) || 0;
+  if (!at || now - at > maxAgeMs) return null;
+  return st;
+}
+
+/** 只认"本次重启之后写的"结果文件（和 dsh-restart 里那条判断同口径）。 */
+export function readRestartResult(committedAt) {
+  let res; let mtime = 0;
+  try { res = JSON.parse(fs.readFileSync(restartResultPath(), 'utf8')); mtime = fs.statSync(restartResultPath()).mtimeMs; } catch { return null; }
+  if (!res || typeof res.newPid === 'undefined') return null;
+  if (mtime <= committedAt) return null;
+  return res;
+}
+
+/** 等到结果文件就绪（最多 timeout 毫秒）；超时返回 null，调用方退化成"不带 pid"。 */
+export async function waitRestartResult(committedAt, timeoutMs = 60_000, stepMs = 3_000) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const r = readRestartResult(committedAt);
+    if (r) return r;
+    if (Date.now() >= deadline) return null;
+    await new Promise((res) => setTimeout(res, stepMs));
+  }
+}
+
+/** 合成正文：有未完回合 ⇒ 自动恢复口径；纯粹被通知 ⇒ 重启完成口径。 */
+export function mergedText({ restore, pid }) {
+  const bare = pid ? `旧 pid ${pid.oldPid} → 新 pid ${pid.newPid}，监听=${pid.up}` : '';
+  if (restore) return bare ? `${RESTORE_TEXT}\n（重启结果：${bare}）` : RESTORE_TEXT;
+  return bare ? `【重启完成】${bare}` : '【重启完成】';
+}
+
+/** 投递成功后清掉 dsh-restart 那边的对应条目。 */
+export function ackRestartPending(ids) {
+  let st;
+  try { st = JSON.parse(fs.readFileSync(restartStatePath(), 'utf8')); } catch { return; }
+  if (!st || !Array.isArray(st.pendingNotify)) return;
+  const done = new Set(ids);
+  const left = st.pendingNotify.filter((x) => !done.has(x));
+  const next = Object.assign({}, st, {
+    pendingNotify: left,
+    phase: left.length === 0 ? 'done' : st.phase,
+    notifyHandledBy: 'dsh-session-resume',
+    notifyHandledAt: new Date().toISOString(),
+  });
+  try { writeJsonAtomic(restartStatePath(), next); } catch (e) { log(`回执写回 restart state 失败：${e && e.message ? e.message : e}`); }
+}
+
+
 // ── 退出时：采集并落盘 ──────────────────────────────────────────────────
 
 /**
@@ -262,8 +342,8 @@ function lookupLive(agents, id) {
  *   活 Agent ⇒ steer（插队）；没加载 ⇒ sessionController.resolveAgent() 冷唤起后 steer。
  * @returns {Promise<{ok:boolean, via?:string, error?:string}>}
  */
-export async function wakeSession(env, sessionId) {
-  const msg = buildRestoreMessage();
+export async function wakeSession(env, sessionId, text = RESTORE_TEXT) {
+  const msg = buildRestoreMessage(text);
   const live = lookupLive(env.agents, sessionId);
   if (live) {
     const how = sendTo(live, msg);
@@ -297,50 +377,94 @@ export async function wakeSession(env, sessionId) {
 
 /**
  * 读 state.json 并逐条恢复；成功清空，失败保留。
+ *
+ * 2026-11-28：与 dsh-restart 合并投递 —— 唤醒条件取并集
+ *   { 本插件记录的未完回合 } ∪ { dsh-restart 的待通知名单 }
+ * 每个会话只发**一条** steer，正文由 mergedText() 决定（三段式），
+ * 投递成功后回执给 dsh-restart（删掉对应条目）。
+ *
  * @returns {Promise<{attempted:number, ok:number, failed:number, cleared:boolean}>}
  */
 export async function restore(env, file = statePath()) {
   const state = readStateFile(file);
-  if (!state || state.sessions.length === 0) {
-    log('恢复：没有待恢复的会话');
+  const resumeSessions = (state && Array.isArray(state.sessions)) ? state.sessions : [];
+  const pendingRestart = readRestartPending();
+  const restartIds = pendingRestart && Array.isArray(pendingRestart.pendingNotify)
+    ? pendingRestart.pendingNotify.map(String).filter(Boolean)
+    : [];
+
+  if (resumeSessions.length === 0 && restartIds.length === 0) {
+    log('恢复：没有待恢复的会话，也没有待送达的重启通知');
     return { attempted: 0, ok: 0, failed: 0, cleared: false };
   }
-  log(`恢复：开始处理 ${state.sessions.length} 个会话（savedAt=${state.savedAt || '未知'}）`);
-  const failed = [];
+
+  // 并集：id → 为什么唤醒它
+  const want = new Map();
+  for (const e of resumeSessions) {
+    const id = String(e && e.id ? e.id : '');
+    if (id) want.set(id, Object.assign({ restore: true, restart: false }, want.get(id) || {}));
+  }
+  for (const id of restartIds) {
+    const cur = want.get(id) || { restore: false, restart: false };
+    cur.restart = true;
+    want.set(id, cur);
+  }
+
+  // 只有涉及重启通知时才等结果文件；等不到就退化成"不带 pid"
+  let pid = null;
+  if (pendingRestart) {
+    const committedAt = Date.parse(pendingRestart.committedAt || pendingRestart.approvedAt || pendingRestart.at || 0) || 0;
+    const waitMs = Number(process.env.DSH_RESTART_RESULT_WAIT_MS) || 60_000;
+    pid = await waitRestartResult(committedAt, waitMs);
+    log(pid ? `重启结果就绪：${pid.oldPid} → ${pid.newPid}` : '重启结果未就绪（超时），按不带 pid 处理');
+  }
+
+  log(`合并投递：共 ${want.size} 个会话（其中重启待通知 ${restartIds.length} 个，resume 记录 ${resumeSessions.length} 个）`);
+  const failedResume = [];
+  const ackedRestart = [];
   let ok = 0;
-  for (const entry of state.sessions) {
-    const id = String(entry && entry.id ? entry.id : '');
-    if (!id) { failed.push({ ...entry, lastError: '条目缺少 id' }); continue; }
+  for (const [id, why] of want) {
+    const text = mergedText({ restore: why.restore, pid: why.restart ? pid : null });
     let r;
     try {
-      r = await wakeSession(env, id);
+      r = await wakeSession(env, id, text);
     } catch (e) {
       r = { ok: false, error: e && e.message ? e.message : String(e) };
     }
     if (r.ok) {
       ok += 1;
-      log(`恢复成功：${id}（${r.via}）`);
+      if (why.restart) ackedRestart.push(id);
+      log(`投递成功：${id}（${r.via}；restore=${why.restore} restart=${why.restart}）`);
     } else {
-      failed.push({ ...entry, lastError: r.error || '未知错误', lastAttempt: new Date().toISOString() });
-      log(`恢复失败：${id} —— ${r.error || '未知错误'}`);
+      if (why.restore) {
+        const entry = resumeSessions.find((x) => String(x && x.id) === id) || { id };
+        failedResume.push({ ...entry, lastError: r.error || '未知错误', lastAttempt: new Date().toISOString() });
+        log(`恢复失败：${id} —— ${r.error || '未知错误'}`);
+      } else {
+        log(`重启通知投递失败：${id} —— ${r.error || '未知错误'}（条目保留，下次启动再试）`);
+      }
     }
     // 逐个来，别在同一毫秒把一堆会话同时点着
     await new Promise((res) => setTimeout(res, 200));
   }
+  if (ackedRestart.length > 0) ackRestartPending(ackedRestart);
+
   let cleared = false;
   try {
-    if (failed.length === 0) {
-      fs.unlinkSync(file);
-      cleared = true;
-      log('恢复：全部成功，state.json 已清空');
-    } else {
-      writeJsonAtomic(file, { savedAt: state.savedAt || null, sessions: failed });
-      log(`恢复：${failed.length} 个失败条目已保留在 state.json`);
+    if (state && resumeSessions.length > 0) {
+      if (failedResume.length === 0) {
+        fs.unlinkSync(file);
+        cleared = true;
+        log('恢复：全部成功，state.json 已清空');
+      } else {
+        writeJsonAtomic(file, { savedAt: state.savedAt || null, sessions: failedResume });
+        log(`恢复：${failedResume.length} 个失败条目已保留在 state.json`);
+      }
     }
   } catch (e) {
     log(`恢复：写回 state.json 失败：${e && e.message ? e.message : e}`);
   }
-  return { attempted: state.sessions.length, ok, failed: failed.length, cleared };
+  return { attempted: want.size, ok, failed: failedResume.length, cleared };
 }
 
 // ── 运行期心跳（2026-11-12 用户要求）────────────────────────────────────
