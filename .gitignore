@@ -1,0 +1,38 @@
+# PicoPhone 根仓库 —— 【纯本地】仓库（2026-10-07 建，用户要求）
+#
+# 目的：让根目录的少数散文件（子Agent须知.md / PROJECT_OVERVIEW.md）也有版本控制。
+# 原则：只跟踪根目录的散文件；下面这些都是【各自独立的 git 仓库】或大文件备份，
+#       绝不能进本仓库（否则嵌套仓库会被记成坏掉的 submodule 引用）。
+#
+# ⚠️ 注意：.gitignore 的行尾不能写注释 —— 那一整行都会被当成模式。
+#
+# 为什么不用 submodule（2026-10-07 核过）：
+#   · dsh-plugins 的 .git 是【文件】= DeepSeekCode 的 worktree ⇒ 不是独立仓库，做不了 submodule
+#   · _agents/* 故意被剥掉 remote（sync 工具的安全设计：空间必须"推不出去"）⇒ 没有 URL 可给
+#   · DeepSeekCode 本来就有自己的 GitHub 远端与历史 ⇒ 再加 submodule 只增维护负担
+
+DeepSeekCode/
+dsh-plugins/
+UserCode/
+_agents/
+_firmware_backup/
+lbp2900plus-re/
+
+# 平台杂物
+Thumbs.db
+Desktop.ini
+*.tmp
+
+# 第三方仓库克隆（不入库）
+_third_party/
+
+
+# 2026-11-13：大备份与产物不入库
+History/
+History.zip
+_docs_backup/
+_autostart_backup/
+models/
+up*.bin
+*.obj
+debug.log

@@ -1,0 +1,194 @@
+{
+  "workspace": "PicoPhone",
+  "version": 2,
+  "generatedAt": "2026-11-21",
+  "note": "重建工作区的唯一权威清单。AI 读本文件 + REBUILD.md，即可按原样摆回目录、分支、子Agent空间、运行配置与外部工具链。",
+  "remote": {
+    "url": "https://github.com/hc-iterator/Phone.git",
+    "mirror": "https://ghproxy.net/https://github.com/hc-iterator/Phone.git",
+    "umbrellaBranch": "main"
+  },
+  "repos": [
+    {
+      "path": "UserCode",
+      "branch": "main",
+      "commit": null,
+      "required": true,
+      "purpose": "用户侧代码（远端 main 分支）"
+    },
+    {
+      "path": "DeepSeekCode",
+      "branch": "deepseek_bunch",
+      "commit": null,
+      "required": true,
+      "purpose": "DSH 工具链/文档/补丁脚本（deepseek_bunch 分支）"
+    },
+    {
+      "path": "dsh-plugins",
+      "branch": "dsh-plugins",
+      "commit": null,
+      "required": true,
+      "purpose": "25 个自有 Cordis 插件（dsh-plugins 分支）"
+    }
+  ],
+  "agentSpaces": {
+    "root": "_agents",
+    "names": [
+      "doctidy",
+      "dsflash",
+      "ernie",
+      "evidence",
+      "kimi",
+      "manuscript",
+      "qwen",
+      "toolchain"
+    ],
+    "branchPattern": "agent/<name>",
+    "baseCommit": "ced64c6",
+    "createWith": "pwsh -File DeepSeekCode\\tools\\agent_space.ps1 -Name <name>",
+    "syncWith": "pwsh -File DeepSeekCode\\tools\\sync_agent_spaces.ps1",
+    "mapTool": "pwsh -File tools\\agent_space_map.ps1",
+    "onboardingDoc": "子Agent须知.md",
+    "note": "每个空间是独立 .git 仓库（不是 submodule），分支 agent/<name>，无 origin；重建时由上述脚本按模板创建，再从模板提交重新同步。"
+  },
+  "directories": [
+    {
+      "path": "docs",
+      "tracked": true,
+      "purpose": "项目文档（补丁说明、审计报告、手稿入口等）"
+    },
+    {
+      "path": "tools",
+      "tracked": true,
+      "purpose": "根级脚本（agent_space_map 等）"
+    },
+    {
+      "path": "notes",
+      "tracked": true,
+      "purpose": "随手笔记"
+    },
+    {
+      "path": "_tools",
+      "tracked": true,
+      "purpose": "共享工具（非第三方）"
+    },
+    {
+      "path": "_facts_shard",
+      "tracked": true,
+      "purpose": "事实分片脚本与导出"
+    },
+    {
+      "path": "models",
+      "tracked": false,
+      "purpose": "大模型文件，重建时另行下载"
+    },
+    {
+      "path": "_third_party",
+      "tracked": false,
+      "purpose": "第三方源码/工具链，禁止改动，重建时另行获取"
+    },
+    {
+      "path": "History",
+      "tracked": false,
+      "purpose": "历史归档"
+    },
+    {
+      "path": "oneclick-installer",
+      "tracked": true,
+      "purpose": "一键安装器"
+    },
+    {
+      "path": "slider_verify",
+      "tracked": true,
+      "purpose": "滑块验证相关源码与 diff"
+    },
+    {
+      "path": "imgfix_ds / imgfix_ds2 / verify_ds_run1 / verify_gpt_run1 / baseline_build_1",
+      "tracked": false,
+      "purpose": "实验产物与验证运行目录，重建时不恢复"
+    }
+  ],
+  "excludedFromRepo": [
+    "_backups/",
+    "_docs_backup/",
+    "_autostart_backup/",
+    "_firmware_backup/",
+    "baseline_build_1/",
+    "_third_party/",
+    "models/",
+    "History/",
+    "History.zip",
+    "*.obj",
+    "*.exe",
+    "*.bin",
+    "*.zip",
+    "*.zstd",
+    "session.v4.jsonl*",
+    ".tmp/",
+    ".tmp-adb/",
+    "undefined/",
+    "node_modules/",
+    "**/*.bak-*",
+    "**/*.corrupt-*",
+    "**/.tmp-*"
+  ],
+  "dshRuntime": {
+    "home": "%DSH_HOME%（本机 C:\\固态盘秘钥\\.dsh）",
+    "notInRepo": [
+      "profiles/web/cordis.patch.yml（运行配置：插件 insert/override）",
+      "profiles/web/cordis.yml（Loader 合成产物）",
+      ".credentials.yaml（含 API Key，绝不入库）",
+      "session-settings/*.json（每会话身份/覆盖值）",
+      "gate/scripts/*.ps1（审批用脚本）",
+      "sessions/**（会话日志，含隐私）",
+      "storages/**（工作区/投影缓存）",
+      "wechat/**（微信通道状态）",
+      "approval-router/audit.jsonl、restart-audit/**"
+    ],
+    "rebuildBy": [
+      "按 DeepSeekCode/docs/补丁-*.md 逐条打补丁",
+      "profiles/web/cordis.patch.yml 需含：hapiopen 与 hapiopen-gpt 两个 provider、dsh-approval-router 的 insert、dsh-admin-gate 的 legacyGateTools:false",
+      "插件目录 junction：profiles/web/node_modules/@local/<plugin> → dsh-plugins/<plugin>"
+    ]
+  },
+  "externalToolchains": [
+    {
+      "name": "Node.js",
+      "version": ">=20",
+      "why": "DSH 与插件运行"
+    },
+    {
+      "name": "Python",
+      "version": "3.15",
+      "why": "脚本/固件工具"
+    },
+    {
+      "name": "MSVC (VS 18/2026 BuildTools)",
+      "version": "-",
+      "why": "C++ 构建（vswhere 探测）"
+    },
+    {
+      "name": "arm-none-eabi-gcc + pico-sdk",
+      "version": "-",
+      "why": "RP2040 固件"
+    },
+    {
+      "name": "JDK 17 + Android cmdline-tools",
+      "version": "-",
+      "why": "安卓 APK 打包（ClawsTerm）"
+    },
+    {
+      "name": "git + Git Credential Manager",
+      "version": "-",
+      "why": "远端仓库认证"
+    }
+  ],
+  "postRebuild": [
+    "确认三个仓库分支：UserCode=main、DeepSeekCode=deepseek_bunch、dsh-plugins=dsh-plugins",
+    "dsh-plugins 下应有 25 个 dsh-* 目录",
+    "按 DeepSeekCode/docs/补丁-*.md 打补丁（含官方包补丁 tools/patch-official-session-settings.ps1）",
+    "重建 _agents/* 子Agent空间（agent_space.ps1 + sync_agent_spaces.ps1）",
+    "启动 DSH：应无 gate_* 工具、有 approval_decide/approval_veto、会话设置有 6 栏",
+    "跑一次 pwsh -File bootstrap.ps1 -Verify 复验"
+  ]
+}
