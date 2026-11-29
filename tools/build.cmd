@@ -18,6 +18,13 @@ REM ============================================================================
 
 cd /d "%~dp0.."
 
+REM  2026-11-20: gcc cannot create temp files under the runtime tree or %TEMP%
+REM  (the sandbox only allows the workspace). build\ is a junction into the real
+REM  workspace build dir, so writing there is allowed after path resolution.
+set "TMP=%CD%\build\.tmp"
+set "TEMP=%TMP%"
+if not exist "%TMP%" mkdir "%TMP%"
+
 set "CMAKE=%USERPROFILE%\.pico-sdk\cmake\v3.31.5\bin\cmake.exe"
 set "NINJA=%USERPROFILE%\.pico-sdk\ninja\v1.12.1\ninja.exe"
 if not exist debug_logs mkdir debug_logs
