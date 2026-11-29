@@ -11,7 +11,7 @@
   "repos": [
     {
       "path": "UserCode",
-      "branch": "main",
+      "branch": "debug-console",
       "commit": null,
       "required": true,
       "purpose": "用户侧代码（远端 main 分支）"
@@ -184,7 +184,7 @@
     }
   ],
   "postRebuild": [
-    "确认三个仓库分支：UserCode=main、DeepSeekCode=deepseek_bunch、dsh-plugins=dsh-plugins",
+    "确认三个仓库分支：UserCode=debug-console、DeepSeekCode=deepseek_bunch、dsh-plugins=dsh-plugins",
     "dsh-plugins 下应有 25 个 dsh-* 目录",
     "按 DeepSeekCode/docs/补丁-*.md 打补丁（含官方包补丁 tools/patch-official-session-settings.ps1）",
     "重建 _agents/* 子Agent空间（agent_space.ps1 + sync_agent_spaces.ps1）",
@@ -192,3 +192,5 @@
     "跑一次 pwsh -File bootstrap.ps1 -Verify 复验"
   ]
 }
+
+

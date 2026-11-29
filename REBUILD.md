@@ -14,7 +14,7 @@
 
 | 本地目录 | 分支 | 说明 |
 |---|---|---|
-| `UserCode/` | **`main`** | 用户侧代码 |
+| `UserCode/` | **`debug-console`** | 用户侧代码（原 `main` 已迁到 `debug-console`，`main` 现在是本伞仓库） |
 | `DeepSeekCode/` | **`deepseek_bunch`** | DSH 工具链、文档、补丁脚本 |
 | `dsh-plugins/` | **`dsh-plugins`** | 我们的 25 个 Cordis 插件 |
 | 根（本文件所在） | **待定**（新分支，不覆盖 `main`） | 说明/清单/脚本/根文档 |
@@ -30,7 +30,7 @@
 mkdir C:\Users\<你>\Desktop\Pico\PicoPhone; cd C:\Users\<你>\Desktop\Pico\PicoPhone
 
 # 1) 三份代码
-git clone -b main           <remote> UserCode
+git clone -b debug-console  <remote> UserCode
 git clone -b deepseek_bunch <remote> DeepSeekCode
 git clone -b dsh-plugins    <remote> dsh-plugins
 
@@ -114,7 +114,7 @@ pwsh -File .\bootstrap.ps1 -Verify    # 只校验不改动
 
 ## 八、重建后的验收清单
 
-- [ ] `git -C UserCode branch --show-current` → `main`
+- [ ] `git -C UserCode branch --show-current` → `debug-console`
 - [ ] `git -C DeepSeekCode branch --show-current` → `deepseek_bunch`
 - [ ] `git -C dsh-plugins branch --show-current` → `dsh-plugins`
 - [ ] `dsh-plugins` 下 **25 个** `dsh-*` 目录
@@ -122,3 +122,4 @@ pwsh -File .\bootstrap.ps1 -Verify    # 只校验不改动
 - [ ] DSH 启动后：**无** `gate_*` 工具，**有** `approval_decide` / `approval_veto`
 - [ ] 会话设置页 **6 栏**：身份 / 子智能体 / 网页搜索 / Agent 循环 / 终端 / 智能体团队
 - [ ] `pwsh -File bootstrap.ps1 -Verify` 全绿
+
