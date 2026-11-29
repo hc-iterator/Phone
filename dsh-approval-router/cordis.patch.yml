@@ -1,0 +1,6 @@
+- insert:
+    - id: dsh-approval-router
+      name: '@local/dsh-approval-router'
+      config:
+        approverSession: session-a58366b8-c5f6-4d39-8cdb-bfda148d5cc2
+        timeoutMs: 60000

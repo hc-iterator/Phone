@@ -1,0 +1,26 @@
+{
+  "name": "@local/dsh-approval-router",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Route official approval/request decisions to sessions that hold an approver identity; fail-closed on timeout.",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-user-approval": "*"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/dsh-user-approval": { "optional": true }
+  },
+  "meta": {
+    "title": "DSH Approval Router",
+    "description": "把官方 approval/request 按会话身份路由：有审批权自己放行，没有就转给审批员，超时拒绝。"
+  }
+}

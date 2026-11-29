@@ -204,6 +204,9 @@ export function decide({ id, decision, decider, reason, selfApproval = false, ex
   entry.decider = decider;
   entry.decidedAt = nowIso();
   entry.decisionReason = String(reason || '');
+  // 2026-11-19（用户批准）：审批员可以批自己的请求，但必须留痕。
+  const isSelfApproval = String(decider || '') === String(entry.actor || '');
+  entry.selfApproval = selfApproval || isSelfApproval;
 
   try {
     appendLedger({
@@ -212,7 +215,7 @@ export function decide({ id, decision, decider, reason, selfApproval = false, ex
       requestedAt: entry.requestedAt, decidedAt: entry.decidedAt,
       elapsedMs: now - Date.parse(entry.requestedAt),
       decider, decision: entry.status, decisionReason: entry.decisionReason,
-      selfApproval, result: executedResult,
+      selfApproval: entry.selfApproval === true, result: executedResult,
     });
   } catch (err) {
     entry.status = 'pending';
@@ -223,6 +226,45 @@ export function decide({ id, decision, decider, reason, selfApproval = false, ex
   pending[id] = entry;
   writePending(pending);
   return { ok: true, status: entry.status, text: `已${entry.status === 'approved' ? '批准' : '拒绝'}（${id}）` };
+}
+
+/**
+ * 2026-11-19（用户批准）：一票否决。
+ * 只对「已批准、尚未执行」的条目生效；已执行（consumed）的不接受追砍。
+ * 谁能调由 index.js 把关（监督人 PicoMode 与用户）。
+ */
+export function veto({ id, decider, reason }) {
+  const pending = readPending();
+  const entry = pending[id];
+  if (!entry) return { ok: false, status: 'unknown', text: `没有这个请求：${id}` };
+  if (entry.status !== 'approved') {
+    return { ok: false, status: entry.status, text: `该请求状态是 ${entry.status}，只有「已批准、未执行」能被否决` };
+  }
+  if (entry.consumed) {
+    return { ok: false, status: 'consumed', text: '该放行已被执行，不可追砍' };
+  }
+  entry.status = 'denied';
+  entry.decider = decider;
+  entry.decidedAt = nowIso();
+  entry.decisionReason = `[否决] ${String(reason || '')}`;
+  entry.vetoedBy = decider;
+  try {
+    appendLedger({
+      seq: nextSeq(), at: entry.decidedAt, actor: entry.actor, op: entry.op, risk: 'high',
+      reason: entry.reason, target: entry.target, diffHash: entry.diffHash,
+      requestedAt: entry.requestedAt, decidedAt: entry.decidedAt,
+      elapsedMs: Date.now() - Date.parse(entry.requestedAt),
+      decider, decision: 'denied', decisionReason: entry.decisionReason,
+      selfApproval: false, vetoedBy: decider, result: 'denied',
+    });
+  } catch (err) {
+    entry.status = 'approved';
+    writePending(pending);
+    return { ok: false, status: 'ledger-failed', text: `台账写失败，否决未落定：${err.message}` };
+  }
+  pending[id] = entry;
+  writePending(pending);
+  return { ok: true, status: 'denied', text: `已否决（${id}），该 gate_ok 立即失效` };
 }
 
 function expireOne(pending, id) {

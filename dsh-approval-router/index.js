@@ -1,0 +1,162 @@
+/**
+ * dsh-approval-router v0.2 —— 接管官方 approval/request 瀑布
+ * Worker 越界必须带 quote:<两位hex>，否则直接拒；approver/manager 可自批。
+ */
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+export const name = '@local/dsh-approval-router';
+export const inject = {
+  tools: { required: true },
+  settings: { required: false },
+  subagents: { required: false },
+};
+
+const DSH_HOME = process.env.DSH_HOME || path.join(os.homedir(), '.dsh');
+const AUDIT_DIR = path.join(DSH_HOME, 'approval-router');
+const AUDIT = path.join(AUDIT_DIR, 'audit.jsonl');
+const SETTINGS_DIR = path.join(DSH_HOME, 'session-settings');
+const TOKENS = path.join(DSH_HOME, 'user-quote', 'tokens.json');
+
+const DEFAULT_APPROVER = 'session-a58366b8-c5f6-4d39-8cdb-bfda148d5cc2';
+const DEFAULT_MANAGER = 'session-b1774d91-62e0-47e0-aa6a-b98c406ad7f1';
+const DEFAULT_TIMEOUT = 60_000;
+
+const log = (m) => { try { console.error(`[approval-router] ${m}`); } catch { /* ignore */ } };
+function audit(rec) {
+  try {
+    fs.mkdirSync(AUDIT_DIR, { recursive: true });
+    fs.appendFileSync(AUDIT, `${JSON.stringify({ at: new Date().toISOString(), ...rec })}\n`, 'utf8');
+  } catch (err) { log(`audit 写失败: ${err && err.message}`); }
+}
+function identityOf(sessionId) {
+  try {
+    const raw = fs.readFileSync(path.join(SETTINGS_DIR, `${sessionId}.json`), 'utf8');
+    const parsed = JSON.parse(raw);
+    return String((parsed && parsed.identity) || 'worker');
+  } catch { return 'worker'; }
+}
+/** 从请求文本里取 quote:<两位hex> */
+export function extractQuote(text) {
+  const m = String(text || '').match(/quote:\s*([0-9a-fA-F]{2})\b/);
+  return m ? m[1].toLowerCase() : '';
+}
+/** 本地校验编号：tokens.json 里有这条即通过 */
+export function verifyQuote(token) {
+  try {
+    const raw = fs.readFileSync(TOKENS, 'utf8');
+    const parsed = JSON.parse(raw);
+    const hit = parsed && parsed.tokens ? parsed.tokens[String(token).toLowerCase()] : undefined;
+    return hit ? { ok: true, sessionId: hit.sessionId, seq: hit.seq, preview: hit.preview || '' } : { ok: false };
+  } catch { return { ok: false }; }
+}
+
+export function apply(ctx, config = {}) {
+  const approver = String(config.approverSession || DEFAULT_APPROVER);
+  const manager = String(config.managerSession || DEFAULT_MANAGER);
+  const timeoutMs = Number(config.timeoutMs) > 0 ? Number(config.timeoutMs) : DEFAULT_TIMEOUT;
+
+  if (!(ctx.get && ctx.get('settings'))) log('inject 缺失: settings，已降级（身份只读文件，缺文件按 worker）');
+
+  const pending = new Map();
+
+  function waitDecision(id, rec, startedAt) {
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        audit({ ...rec, decidedBy: '', outcome: 'timeout', ms: Date.now() - startedAt });
+        resolve('rejected');
+      }, timeoutMs);
+      if (timer.unref) timer.unref();
+      pending.set(id, { resolve, timer, rec, startedAt });
+    });
+  }
+
+  ctx.effect(() => ctx.on('approval/request', async (request, next) => {
+    const started = Date.now();
+    const requester = String((request && (request.sessionId || (request.agent && request.agent.id))) || '');
+    const tool = String((request && (request.tool || request.toolName)) || '');
+    const target = String((request && (request.target || request.path)) || '');
+    const identity = identityOf(requester);
+    const text = `${(request && request.reason) || ''} ${target} ${JSON.stringify((request && request.args) || {})}`.slice(0, 2000);
+
+    if (identity === 'approver' || identity === 'manager') {
+      audit({ id: '', requester, identity, tool, target, quote: '', verifier: '', approver, decidedBy: requester, vetoedBy: '', outcome: 'allowed-once', selfApproval: true, ms: Date.now() - started });
+      return 'allowed-once';
+    }
+
+    const quote = extractQuote(text);
+    if (!quote) {
+      audit({ id: '', requester, identity, tool, target, quote: '', verifier: 'missing', approver, decidedBy: '', vetoedBy: '', outcome: 'rejected', reason: 'no-quote', ms: Date.now() - started });
+      return 'rejected';
+    }
+    const v = verifyQuote(quote);
+    if (!v.ok) {
+      audit({ id: '', requester, identity, tool, target, quote, verifier: 'missing', approver, decidedBy: '', vetoedBy: '', outcome: 'rejected', reason: 'quote-invalid', ms: Date.now() - started });
+      return 'rejected';
+    }
+
+    const id = `ar_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+    const rec = { id, requester, identity, tool, target, quote, verifier: 'ok', approver, decidedBy: '', vetoedBy: '', outcome: '' };
+    audit({ ...rec, outcome: 'forwarded', ms: Date.now() - started });
+    try {
+      const msg = `【审批 ${id}】\n会话：${requester}（${identity}）\n工具：${tool}\n目标：${target}\n参数摘要：${text.slice(0, 200)}\n编号：quote:${quote}\n限时 ${timeoutMs / 1000}s：审批员 approval_decide({id:"${id}",decision:"allow"|"deny"})；项目管理员可 approval_veto({id:"${id}",reason})`;
+      const agents = ctx.get ? ctx.get('agents') : undefined;
+      const push = (sid) => {
+        const agent = agents && typeof agents.get === 'function' ? agents.get(sid) : undefined;
+        if (agent && typeof agent.followup === 'function') {
+          agent.followup({ id: `m_${id}_${sid}`, role: 'user', content: [{ type: 'text', text: msg }], source: { kind: 'agent-message', form: 'relay', senderSessionId: requester } });
+        }
+      };
+      push(approver);
+      push(manager);
+    } catch (err) { log(`转发失败 ${id}: ${err && err.message}`); }
+
+    const decision = await waitDecision(id, rec, started);
+    return decision === 'allow' ? 'allowed-once' : 'rejected';
+  }, { global: true, prepend: true }), 'dsh-approval-router: waterfall');
+  log('已接管 approval/request 瀑布');
+
+  const decide = {
+    name: 'approval_decide',
+    description: 'Approve or deny one pending approval request (approver only).',
+    parameters: { type: 'object', additionalProperties: false, properties: { id: { type: 'string' }, decision: { type: 'string', enum: ['allow', 'deny'] }, reason: { type: 'string' } }, required: ['id', 'decision'] },
+    output: { schema: { type: 'object', additionalProperties: true }, render: (_a, v) => [{ type: 'text', text: (v && v.text) || JSON.stringify(v) }] },
+    async execute(args, exec) {
+      const actor = String((exec && exec.agent && exec.agent.id) || '');
+      if (identityOf(actor) !== 'approver') return { ok: false, text: '无权限：只有审批员（identity=approver）能裁决' };
+      const p = pending.get(String(args.id || ''));
+      if (!p) return { ok: false, text: `没有这个待批请求：${args.id}` };
+      pending.delete(String(args.id));
+      clearTimeout(p.timer);
+      const allow = args.decision === 'allow';
+      p.resolve(allow ? 'allow' : 'deny');
+      audit({ ...p.rec, decidedBy: actor, outcome: allow ? 'allowed-once' : 'rejected', ms: Date.now() - p.startedAt });
+      return { ok: true, text: `已裁决：${allow ? 'allow' : 'deny'}` };
+    },
+  };
+
+  const veto = {
+    name: 'approval_veto',
+    description: 'Veto a pending approval request (project manager only); takes effect immediately.',
+    parameters: { type: 'object', additionalProperties: false, properties: { id: { type: 'string' }, reason: { type: 'string' } }, required: ['id'] },
+    output: { schema: { type: 'object', additionalProperties: true }, render: (_a, v) => [{ type: 'text', text: (v && v.text) || JSON.stringify(v) }] },
+    async execute(args, exec) {
+      const actor = String((exec && exec.agent && exec.agent.id) || '');
+      if (identityOf(actor) !== 'manager') return { ok: false, text: '无权限：只有项目管理员（identity=manager）能否决' };
+      const p = pending.get(String(args.id || ''));
+      if (!p) return { ok: false, text: `没有这个待批请求：${args.id}` };
+      pending.delete(String(args.id));
+      clearTimeout(p.timer);
+      p.resolve('rejected');
+      audit({ ...p.rec, decidedBy: '', vetoedBy: actor, outcome: 'vetoed', reason: args.reason || '', ms: Date.now() - p.startedAt });
+      return { ok: true, text: `已否决 ${args.id}` };
+    },
+  };
+
+  ctx.effect(() => ctx.tools.register(decide), 'dsh-approval-router: approval_decide');
+  ctx.effect(() => ctx.tools.register(veto), 'dsh-approval-router: approval_veto');
+}
+
+export const _test = { extractQuote, verifyQuote, identityOf };

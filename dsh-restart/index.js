@@ -7,13 +7,15 @@
  *        候选 = 除发起者外「正在干活」的会话（本轮在跑 / 有子 Agent 在跑）
  *        给它们投递【Agent 消息】（source.kind='agent-message'，不是用户消息）
  *        阻塞等待，最长 3 分钟：
- *          全员同意 → 返回 { phase:'approved', token }
+ *          全员同意 → 返回 { phase:'approved', targets }   （2026-11-21 起**不再生成 token**）
  *          任一拒绝 → 返回 { phase:'denied', reasons }
  *          没齐     → 返回 { phase:'collecting' }，转后台
  *        后台：5 分钟催未决者，10 分钟作废（phase:'expired'）
  *
- *   ② dsh_restart_commit({token})
- *        只有 phase='approved' 且 token 未用过才生效；用掉即作废，只能一次。
+ *   ② dsh_restart_commit()        （无参数）
+ *        只有 phase='approved' 才生效；执行后状态置 committed/tokenUsed，
+ *        同一状态不能执行第二次——**一次性由插件自己记住的状态保证，不靠 token**。
+ *        旧状态文件里残留的 token 字段一律忽略（不迁移）。
  *        这一步才真正排定重启——① 绝不重启。
  *
  *   表决：allowdshrestarting（同意）/ stopdshfromrestarting（拒绝，必须写理由）
@@ -29,6 +31,7 @@ import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import * as audit from './lib/audit.js';
 // 会话日志是多帧 zstd（追加写入）：同步解码器只认第一帧，所以按 magic 逐帧解。
 import { zstdDecompressSync } from 'node:zlib';
 
@@ -129,7 +132,6 @@ export function recordVote(state, sid, decision, reason, now = Date.now()) {
   if (decision === 'deny') { next.phase = 'denied'; return { state: next, transition: 'denied' }; }
   if (next.targets.every((t) => next.votes[t])) {
     next.phase = 'approved';
-    next.token = randomUUID();
     next.approvedAt = new Date(now).toISOString();
     return { state: next, transition: 'approved' };
   }
@@ -146,13 +148,25 @@ export function tick(state, now = Date.now()) {
   return { state, nudge: false };
 }
 
-/** ② 的准入判定。 */
+/**
+ * ② 的准入判定。
+ *
+ * 2026-11-21 用户改口径：**不要 token**，一次性由插件自己记住的状态保证。
+ * 所以这里只看状态：必须是 approved、未过期、没提交过。
+ * 第二个参数 `token` 只为兼容旧调用保留（旧状态文件里的 token 字段忽略、不迁移）。
+ */
 export function canCommit(state, token, now = Date.now()) {
+  void token;
   if (!state) return { ok: false, error: '没有重启请求' };
-  if (state.approvedAt && now - Date.parse(state.approvedAt) > EXPIRE_MS) return { ok: false, error: '凭证已过期（批准后超过 10 分钟）' };
+  if (state.approvedAt && now - Date.parse(state.approvedAt) > EXPIRE_MS) return { ok: false, error: '这次批准已过期（批准后超过 10 分钟）' };
   if (state.phase !== 'approved') return { ok: false, error: '当前状态是 ' + state.phase + '，不能执行重启' };
-  if (state.tokenUsed) return { ok: false, error: '该凭证已用过，不能重复重启' };
-  if (!state.token || token !== state.token) return { ok: false, error: '凭证不匹配' };
+  // 去掉 token 之后，"票是否满员"必须在这里显式校验一次：
+  // 万一状态被外部改成 approved（或老版本残留），也不能在有人没表决时就把机器重启掉。
+  const pending = pendingTargets(state);
+  if (pending.length > 0) {
+    return { ok: false, error: '还有 ' + pending.length + ' 个会话未表决：' + pending.join(', ') };
+  }
+  if (state.tokenUsed === true) return { ok: false, error: '这次重启已经执行过，不能重复提交' };
   return { ok: true };
 }
 
@@ -244,6 +258,17 @@ function scheduleRestart() {
 // ── 插件主体 ────────────────────────────────────────────────────────────
 export function apply(ctx) {
   ensureDir();
+
+  // ── 重启审计：启动快照 + 配置差异 + 文件监听 ──────────────────────
+  try {
+    const boot = audit.bootAudit();
+    const line = audit.reasonLine(boot);
+    log(`restart-audit: ${line}${boot.changes.length ? ' :: ' + boot.changes.map((c) => c.file).join(',') : ''}`);
+    ctx.logger?.info?.(`[dsh-restart] ${line}`);
+    ctx.effect(() => audit.watchFiles(), 'dsh-restart: audit watcher');
+  } catch (e) {
+    log(`restart-audit boot failed: ${e && e.message ? e.message : String(e)}`);
+  }
 
   const senderOf = (exec) => {
     try { if (exec && exec.agent && exec.agent.id) return String(exec.agent.id); } catch {}
@@ -552,14 +577,14 @@ export function apply(ctx) {
     name: 'dsh_restart',
     description:
       'Request a DSH restart. Notifies every OTHER busy conversation with an Agent message, then waits up to 3 minutes until all agree. ' +
-      'It never restarts by itself: on approval it returns a one-shot token, and only dsh_restart_commit with that token restarts.',
+      'It never restarts by itself: on approval it only marks the state approved, and dsh_restart_commit (no arguments) performs the restart at most once per approval.',
     parameters: {
       type: 'object', additionalProperties: false,
       properties: { note: { type: 'string', description: 'Optional one-line reason shown to the peers.' } },
     },
     output: {
       schema: { type: 'object', additionalProperties: true },
-      render: (_a, v) => [{ type: 'text', text: ((typeof (v && v.text) === 'string' ? v.text : JSON.stringify(v)) + (v && v.token ? '\ntoken=' + v.token + '\n（把 token 原样传给 dsh_restart_commit 即可执行；一次性，用掉作废）' : '')) }],
+      render: (_a, v) => [{ type: 'text', text: ((typeof (v && v.text) === 'string' ? v.text : JSON.stringify(v))) }],
     },
     timeoutMs: WAIT_BLOCK_MS + 20000,
     async execute(args, exec) {
@@ -575,12 +600,12 @@ export function apply(ctx) {
       const targets = busySessions(requester);
       const st = newState({ id: randomUUID(), requester, note: args && args.note, targets });
       writeState(st);
+      try { audit.noteRequest({ by: requester, note: args && args.note, targets: st.targets }); } catch { /* 审计失败不影响重启 */ }
 
       if (targets.length === 0) {
         st.phase = 'approved';
-        st.token = randomUUID();
         writeState(st);
-        return { ok: true, phase: 'approved', token: st.token, targets: [], text: '没有其它正在干活的会话，表决为空 ⇒ 已批准。用 dsh_restart_commit 执行（token 只能用一次）。' };
+        return { ok: true, phase: 'approved', targets: [], text: '没有其它正在干活的会话，表决为空 ⇒ 已批准。调用 dsh_restart_commit 执行（只能提交一次）。' };
       }
 
       const notified = notifyTargets(targets, 'request',
@@ -603,7 +628,7 @@ export function apply(ctx) {
         const s = readState();
         if (!s || s.id !== st.id) return { ok: false, text: '请求状态被外部清理，表决中止' };
         if (s.phase === 'approved') {
-          return { ok: true, phase: 'approved', token: s.token, targets: s.targets, text: '全员同意（' + s.targets.length + '/' + s.targets.length + '）⇒ 已批准。调用 dsh_restart_commit 执行。' };
+          return { ok: true, phase: 'approved', targets: s.targets, text: '全员同意（' + s.targets.length + '/' + s.targets.length + '）⇒ 已批准。调用 dsh_restart_commit 执行（只能提交一次）。' };
         }
         if (s.phase === 'denied') {
           const reasons = Object.entries(s.votes).filter((kv) => kv[1].decision === 'deny').map((kv) => kv[0] + '：' + kv[1].reason);
@@ -619,18 +644,19 @@ export function apply(ctx) {
 
   const defCommit = {
     name: 'dsh_restart_commit',
-    description: 'Execute an approved DSH restart with the one-shot token returned by dsh_restart. The token is consumed.',
+    description: 'Execute an approved DSH restart. No token: the plugin remembers the approved state and consumes it, so this can run at most once per approval.',
     parameters: {
       type: 'object', additionalProperties: false,
-      properties: { token: { type: 'string' } }, required: ['token'],
+      properties: {},
     },
     output: {
       schema: { type: 'object', additionalProperties: true },
-      render: (_a, v) => [{ type: 'text', text: ((typeof (v && v.text) === 'string' ? v.text : JSON.stringify(v)) + (v && v.token ? '\ntoken=' + v.token + '\n（把 token 原样传给 dsh_restart_commit 即可执行；一次性，用掉作废）' : '')) }],
+      render: (_a, v) => [{ type: 'text', text: ((typeof (v && v.text) === 'string' ? v.text : JSON.stringify(v))) }],
     },
     async execute(args, exec) {
+      void args;
       const st = readState();
-      const gate = canCommit(st, args && args.token);
+      const gate = canCommit(st);
       if (!gate.ok) return { ok: false, text: gate.error };
       // 只认发起者：A 申请、B 提交 这条路必须堵死（2026-10-31 事故：另一个会话
       // 为加载自己的工具而重启，把正在对话的用户一起断开）。
@@ -650,14 +676,48 @@ export function apply(ctx) {
       const r = scheduleRestart();
       if (!r.ok) {
         writeState(Object.assign({}, st, { tokenUsed: false, phase: 'approved' }));
+        try { audit.noteCommit({ by: caller0, ok: false, detail: r.error }); } catch { /* ignore */ }
         return { ok: false, text: r.error };
       }
+      try { audit.noteCommit({ by: caller0, ok: true, detail: 'scheduled' }); } catch { /* ignore */ }
       return { ok: true, text: '已排定重启（只排一次：2099 任务 + 单次触发 + 自删）。约 20 秒后回来。' };
     },
   };
 
   // 2026-10-31：补上 harness 自带 agent_send 缺的能力 —— 「把消息送到关着的会话」。
   // agent_send 只认活动会话；本工具走 relay 的三级投递（含 sessionController.prompt 唤起）。
+  // 只读工具：查最近的重启审计（boot 差异 / 请求 / 执行 / 配置写入）
+  const defAudit = {
+    name: 'restart_audit',
+    description: 'Read recent restart audit records: boot snapshots with config diffs, restart requests, commits, and config-file watch events.',
+    parameters: {
+      type: 'object', additionalProperties: false,
+      properties: { days: { type: 'number', description: 'How many days back (default 3, max 30).' } },
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render: (_a, v) => [{ type: 'text', text: (typeof (v && v.text) === 'string' ? v.text : JSON.stringify(v)) }],
+    },
+    async execute(args) {
+      const days = Number(args && args.days) > 0 ? Math.min(30, Number(args.days)) : 3;
+      const recs = audit.read(days);
+      const boots = recs.filter((r) => r.kind === 'boot');
+      const reqs = recs.filter((r) => r.kind === 'request');
+      const commits = recs.filter((r) => r.kind === 'commit');
+      const watches = recs.filter((r) => r.kind === 'watch');
+      const base = (f) => String(f || '').split(/[\\/]/).pop();
+      const lines = [`最近 ${days} 天：boot ${boots.length} 次 / 重启请求 ${reqs.length} / 执行 ${commits.length} / 配置写入事件 ${watches.length}`];
+      for (const b of boots.slice(-10)) {
+        const ch = Array.isArray(b.changed) && b.changed.length ? ` [${b.changed.map(base).join(',')}]` : '';
+        lines.push(`  ${b.at} boot pid=${b.pid} prev=${b.prevPid || '-'} 原因=${b.reason}${ch}`);
+      }
+      for (const q of reqs.slice(-10)) lines.push(`  ${q.at} 请求 by=${q.by} note=${q.note || '-'} 目标=${(q.targets || []).length}`);
+      for (const c of commits.slice(-10)) lines.push(`  ${c.at} 执行 by=${c.by} ok=${c.ok} ${c.detail || ''}`);
+      for (const w of watches.slice(-10)) lines.push(`  ${w.at} 写入 ${base(w.file)} (${w.event})`);
+      return { ok: true, days, boots, requests: reqs, commits, watches, text: lines.join('\n') };
+    },
+  };
+
   const defWake = {
     name: 'dsh_wake_session',
     description: 'Deliver an Agent message to a session by id, waking it if it is not loaded (agent_send cannot do this). Omit `to` to send to yourself.',
@@ -670,7 +730,7 @@ export function apply(ctx) {
     },
     output: {
       schema: { type: 'object', additionalProperties: true },
-      render: (_a, v) => [{ type: 'text', text: ((typeof (v && v.text) === 'string' ? v.text : JSON.stringify(v)) + (v && v.token ? '\ntoken=' + v.token + '\n（把 token 原样传给 dsh_restart_commit 即可执行；一次性，用掉作废）' : '')) }],
+      render: (_a, v) => [{ type: 'text', text: ((typeof (v && v.text) === 'string' ? v.text : JSON.stringify(v))) }],
     },
     async execute(args, exec) {
       const self = senderOf(exec);
@@ -682,11 +742,11 @@ export function apply(ctx) {
   };
 
   const defStatus = {    name: 'dsh_restart_status',
-    description: 'Show the current restart request: phase, votes, pending peers, denial reasons, token state.',
+    description: 'Show the current restart request: phase (collecting/approved/denied/expired/committed), votes, pending peers and denial reasons.',
     parameters: { type: 'object', additionalProperties: false, properties: {} },
     output: {
       schema: { type: 'object', additionalProperties: true },
-      render: (_a, v) => [{ type: 'text', text: ((typeof (v && v.text) === 'string' ? v.text : JSON.stringify(v)) + (v && v.token ? '\ntoken=' + v.token + '\n（把 token 原样传给 dsh_restart_commit 即可执行；一次性，用掉作废）' : '')) }],
+      render: (_a, v) => [{ type: 'text', text: ((typeof (v && v.text) === 'string' ? v.text : JSON.stringify(v))) }],
     },
     async execute() {
       const st = readState();
@@ -701,7 +761,7 @@ export function apply(ctx) {
           '发起者=' + st.requester + (st.note ? ' 备注=' + st.note : ''),
           '目标=' + st.targets.length + ' 已表决=' + Object.keys(st.votes).length + ' 未决=' + (pending.join(',') || '无'),
           denies.length ? '拒绝理由：\n' + denies.join('\n') : '',
-          st.phase === 'approved' ? '已批准：用 dsh_restart_commit 执行（token 一次性）' : '',
+          st.phase === 'approved' ? '已批准：调用 dsh_restart_commit 执行（只能提交一次）' : (st.phase === 'committed' ? '已提交：重启已安排' : ''),
         ].filter(Boolean).join('\n'),
       };
     },
@@ -716,7 +776,7 @@ export function apply(ctx) {
     },
     output: {
       schema: { type: 'object', additionalProperties: true },
-      render: (_a, v) => [{ type: 'text', text: ((typeof (v && v.text) === 'string' ? v.text : JSON.stringify(v)) + (v && v.token ? '\ntoken=' + v.token + '\n（把 token 原样传给 dsh_restart_commit 即可执行；一次性，用掉作废）' : '')) }],
+      render: (_a, v) => [{ type: 'text', text: ((typeof (v && v.text) === 'string' ? v.text : JSON.stringify(v))) }],
     },
     async execute(args, exec) {
       const sid = senderOf(exec);
@@ -742,6 +802,7 @@ export function apply(ctx) {
   ctx.effect(() => ctx.tools.register(defRequest), 'dsh-restart: dsh_restart');
   ctx.effect(() => ctx.tools.register(defCommit), 'dsh-restart: dsh_restart_commit');
   ctx.effect(() => ctx.tools.register(defStatus), 'dsh-restart: dsh_restart_status');
+  ctx.effect(() => ctx.tools.register(defAudit), 'dsh-restart: restart_audit');
   ctx.effect(() => ctx.tools.register(defWake), 'dsh-restart: dsh_wake_session');
   ctx.effect(() => ctx.tools.register(voteTool('allow', 'allowdshrestarting', 'Agree to the pending DSH restart.')), 'dsh-restart: allow');
   ctx.effect(() => ctx.tools.register(voteTool('deny', 'stopdshfromrestarting', 'Refuse the pending DSH restart; a reason is required.')), 'dsh-restart: deny');

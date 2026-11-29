@@ -1,0 +1,9 @@
+{
+  "name": "@local/dsh-user-quote",
+  "version": "0.1.0",
+  "private": true,
+  "description": "用户语言库：只认会话日志里的真人 user/message，Agent 只能问“倒数第几句”，库自己取原文并签发短 token（2 位十六进制，按时间循环）。任何 Agent 拿 token 可查证。",
+  "type": "module",
+  "exports": { ".": "./index.js", "./package.json": "./package.json" },
+  "files": ["index.js", "README.md"]
+}

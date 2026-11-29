@@ -33,7 +33,7 @@ function stateFile() {
   return path.join(stateDir(), 'trash.json');
 }
 
-/** 读回收站状态；任何异常都退回空状态，绝不让 UI 因为坏文件打不开。 */
+/** 读回收站状态；异常时**先把坏文件改名留证**再退回空状态，绝不让下一次 save() 覆盖证据。 */
 export function load() {
   try {
     const raw = JSON.parse(fs.readFileSync(stateFile(), 'utf8'));
@@ -43,7 +43,17 @@ export function load() {
     // gateUntil：删除通道的开放截止时间（epoch ms）。0 / 过期 = 封死。
     const gateUntil = raw && typeof raw.gateUntil === 'number' ? raw.gateUntil : 0;
     return { version: 1, entries, gateUntil };
-  } catch {
+  } catch (e) {
+    // 2026-11-21（阶段0-P0-1）：坏文件必须留证，否则下一次 save() 把 28 条记录覆盖成空。
+    try {
+      if (fs.existsSync(stateFile())) {
+        const bad = `${stateFile()}.corrupt-${Date.now()}`;
+        fs.renameSync(stateFile(), bad);
+        console.error('[session-trash] 状态文件损坏，已备份到', bad, String((e && e.message) || e));
+      }
+    } catch (e2) {
+      console.error('[session-trash] 损坏文件备份失败:', String((e2 && e2.message) || e2));
+    }
     return { version: 1, entries: {}, gateUntil: 0 };
   }
 }
@@ -62,25 +72,37 @@ export function setGate(minutes) {
   const state = load();
   const mins = Math.min(Math.max(Number(minutes) || 0, 1), 120);
   state.gateUntil = Date.now() + mins * 60 * 1000;
-  save(state);
+  const w = save(state);
+  if (!w.ok) return { ok: false, open: false, error: w.error, until: 0, minutes: 0 };
   return { ok: true, open: true, until: state.gateUntil, minutes: mins };
 }
 
 export function closeGate() {
   const state = load();
   state.gateUntil = 0;
-  save(state);
+  const w = save(state);
+  if (!w.ok) return { ok: false, open: false, error: w.error, until: 0 };
   return { ok: true, open: false, until: 0 };
 }
 
-/** 原子写：先写 .tmp 再 rename，避免半截文件。 */
+/**
+ * 原子写：先写 .tmp 再 rename，避免半截文件。
+ * 2026-11-21（阶段0-P0-1）：原来 `catch {}` 吞掉一切写盘失败且不返回，
+ * 调用方永远以为成功——盘满/只读时回收站记录凭空消失却没人知道。
+ * 现在返回 {ok} / {ok:false,error}，由调用方决定是否上报。
+ */
 export function save(state) {
   try {
     fs.mkdirSync(stateDir(), { recursive: true });
     const tmp = `${stateFile()}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(state, null, 2), 'utf8');
     fs.renameSync(tmp, stateFile());
-  } catch {}
+    return { ok: true };
+  } catch (e) {
+    const error = String((e && e.message) || e);
+    console.error('[session-trash] 写状态失败:', error);
+    return { ok: false, error };
+  }
 }
 
 /** 会话目录：<DSH_HOME>/sessions/<工作区目录>/<sessionId> */
@@ -314,7 +336,8 @@ export async function run(ctx, action, items = [], opts = {}) {
       };
       done.push(sessionId);
     }
-    save(state);
+    const w1 = save(state);
+    if (!w1.ok) return { ok: false, affected: done, error: w1.error };
     return { ok: true, affected: done };
   }
 
@@ -353,7 +376,8 @@ export async function run(ctx, action, items = [], opts = {}) {
       delete state.entries[sessionId];
       done.push(sessionId);
     }
-    save(state);
+    const w1 = save(state);
+    if (!w1.ok) return { ok: false, affected: done, error: w1.error };
     return { ok: true, affected: done };
   }
 
@@ -376,7 +400,8 @@ export async function run(ctx, action, items = [], opts = {}) {
         failed.push(sessionId);
       }
     }
-    save(state);
+    const w2 = save(state);
+    if (!w2.ok) return { ok: false, affected: done, failed, error: w2.error };
     return { ok: true, affected: done, failed };
   }
 

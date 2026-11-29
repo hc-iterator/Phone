@@ -1,0 +1,7 @@
+- insert:
+    - id: dsh-token-meter
+      name: '@local/dsh-token-meter'
+      config:
+        prices:
+          claude-sonnet-5: { in: 20.0, out: 100.0, cacheRead: 2.0 }
+        calibrateProvider: hapiopen

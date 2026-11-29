@@ -41,6 +41,7 @@ const GROUPS = {
   admin: { prefix: 'pm_', label: '管理员：任命、撤销、查询' },
   ws: { prefix: 'ws_', label: '工作状态：模式与角色' },
   gate: { prefix: 'gate_', label: '危险操作闸门：申请、决定、状态' },
+  wechat: { names: ['notify_wechat', 'send_to_wechat', 'session_control', 'model_control'], label: '微信与渠道：推送、发文件、切会话、换模型' },
 };
 const GROUP_KEYS = Object.keys(GROUPS);
 const CATALOG_KEYS = GROUP_KEYS.filter((k) => k !== 'probe');
@@ -66,6 +67,8 @@ function visibleNames(ctx, agent) {
 function namesOfGroup(names, key) {
   const g = GROUPS[key];
   if (g === void 0) return [];
+  // 2026-11-20：显式名单组（names: [...]）优先——微信那 4 个工具名字毫无共同前缀，只能点名。
+  if (Array.isArray(g.names)) return names.filter((n) => g.names.includes(n));
   const byPrefix = names.filter((n) => n.startsWith(g.prefix));
   // 没有 match 的组按前缀整体归属；有 match 的组再用关键字细分（REA 未实装时关键字是预估，需校准）
   return g.match === void 0 ? byPrefix : byPrefix.filter((n) => g.match.test(n));
