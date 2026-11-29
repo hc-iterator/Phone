@@ -1,0 +1,87 @@
+{
+  "claude-haiku-4.5": {
+    "in": 10.0,
+    "out": 50.03,
+    "cacheRead": 1.0
+  },
+  "gpt-6.1-sol": {
+    "in": 5.34,
+    "out": 26.68,
+    "cacheRead": 0.53
+  },
+  "deepseek-v4.1-flash": {
+    "in": 0.6,
+    "out": 2.4,
+    "cacheRead": 0.06
+  },
+  "gemini-3.8-flash": {
+    "in": 2.25,
+    "out": 11.26,
+    "cacheRead": 0.23
+  },
+  "claude-sonnet-5": {
+    "in": 20.01,
+    "out": 100.05,
+    "cacheRead": 2.0
+  },
+  "gpt-6-sol": {
+    "in": 5.34,
+    "out": 26.68,
+    "cacheRead": 0.53
+  },
+  "claude-sonnet-4.6": {
+    "in": 30.01,
+    "out": 150.07,
+    "cacheRead": 3.0
+  },
+  "gpt-6-astra": {
+    "in": 26.68,
+    "out": 133.4,
+    "cacheRead": 2.67
+  },
+  "gemini-3.1-pro": {
+    "in": 6.0,
+    "out": 36.02,
+    "cacheRead": 0.6
+  },
+  "claude-opus-4.7": {
+    "in": 50.03,
+    "out": 250.13,
+    "cacheRead": 5.0
+  },
+  "claude-haiku-5.5": {
+    "in": 1.0,
+    "out": 5.0,
+    "cacheRead": 0.1
+  },
+  "gpt-5.6-sol": {
+    "in": 13.34,
+    "out": 80.04,
+    "cacheRead": 1.33
+  },
+  "deepseek-v4-pro": {
+    "in": 0.6,
+    "out": 2.4,
+    "cacheRead": 0.06
+  },
+  "gpt-5.6-terra": {
+    "in": 5.34,
+    "out": 32.02,
+    "cacheRead": 0.53
+  },
+  "claude-opus-5": {
+    "in": 50.03,
+    "out": 250.13,
+    "cacheRead": 5.0
+  },
+  "claude-opus-4.8": {
+    "in": 50.03,
+    "out": 250.13,
+    "cacheRead": 5.0
+  },
+  "claude-opus-4.6": {
+    "in": 50.03,
+    "out": 250.13,
+    "cacheRead": 5.0
+  }
+}

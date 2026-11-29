@@ -1,0 +1,1061 @@
+{
+  "meta": {
+    "汇率": 6.67,
+    "来源": "hapiopen.cc 模型广场 + groups/available",
+    "生成": "2026-11-14",
+    "单位": "人民币元 / 百万 token",
+    "公式": "实付 = 官方美元价 × 分组倍率 × 汇率；cacheRead 官方未给，按输入价 10% 估算",
+    "flat规则": "仅作参考下限：同一模型取实付最低的那组。真实计费请用 flatByGroup[你实际用的组]，否则会低估（用户实开 Claude Max外接 1.5×，用 flat 最低价会低估 5 倍）",
+    "assumed规则": "true = 该组是否提供此模型属推定（拼车/缓存/第三方渠道）；false = 同名官方渠道，归属基本可信",
+    "备注": "kimi-k3 / grok-ultra / 国模 / image / banana / minimax 六组缺官方美元价，models 留空等补价"
+  },
+  "groups": {
+    "claude-max": {
+      "name": "Claude Max",
+      "multiplier": 1.5,
+      "models": {
+        "claude-sonnet-5": {
+          "in": 20.01,
+          "out": 100.05,
+          "cacheRead": 2.0,
+          "assumed": false
+        },
+        "claude-sonnet-4.6": {
+          "in": 30.01,
+          "out": 150.07,
+          "cacheRead": 3.0,
+          "assumed": false
+        },
+        "claude-opus-4.6": {
+          "in": 50.03,
+          "out": 250.13,
+          "cacheRead": 5.0,
+          "assumed": false
+        },
+        "claude-opus-4.7": {
+          "in": 50.03,
+          "out": 250.13,
+          "cacheRead": 5.0,
+          "assumed": false
+        },
+        "claude-opus-4.8": {
+          "in": 50.03,
+          "out": 250.13,
+          "cacheRead": 5.0,
+          "assumed": false
+        },
+        "claude-opus-5": {
+          "in": 50.03,
+          "out": 250.13,
+          "cacheRead": 5.0,
+          "assumed": false
+        },
+        "claude-haiku-4.5": {
+          "in": 10.0,
+          "out": 50.03,
+          "cacheRead": 1.0,
+          "assumed": false
+        },
+        "claude-haiku-5.5": {
+          "in": 1.0,
+          "out": 5.0,
+          "cacheRead": 0.1,
+          "assumed": false
+        }
+      }
+    },
+    "claude-max-external": {
+      "name": "Claude Max外接",
+      "multiplier": 1.5,
+      "models": {
+        "claude-sonnet-5": {
+          "in": 20.01,
+          "out": 100.05,
+          "cacheRead": 2.0,
+          "assumed": false
+        },
+        "claude-sonnet-4.6": {
+          "in": 30.01,
+          "out": 150.07,
+          "cacheRead": 3.0,
+          "assumed": false
+        },
+        "claude-opus-4.6": {
+          "in": 50.03,
+          "out": 250.13,
+          "cacheRead": 5.0,
+          "assumed": false
+        },
+        "claude-opus-4.7": {
+          "in": 50.03,
+          "out": 250.13,
+          "cacheRead": 5.0,
+          "assumed": false
+        },
+        "claude-opus-4.8": {
+          "in": 50.03,
+          "out": 250.13,
+          "cacheRead": 5.0,
+          "assumed": false
+        },
+        "claude-opus-5": {
+          "in": 50.03,
+          "out": 250.13,
+          "cacheRead": 5.0,
+          "assumed": false
+        },
+        "claude-haiku-4.5": {
+          "in": 10.0,
+          "out": 50.03,
+          "cacheRead": 1.0,
+          "assumed": false
+        },
+        "claude-haiku-5.5": {
+          "in": 1.0,
+          "out": 5.0,
+          "cacheRead": 0.1,
+          "assumed": false
+        }
+      }
+    },
+    "enterprise-kiro": {
+      "name": "企业版 kiro",
+      "multiplier": 0.8,
+      "models": {
+        "claude-sonnet-5": {
+          "in": 10.67,
+          "out": 53.36,
+          "cacheRead": 1.07,
+          "assumed": true
+        },
+        "claude-sonnet-4.6": {
+          "in": 16.01,
+          "out": 80.04,
+          "cacheRead": 1.6,
+          "assumed": true
+        },
+        "claude-opus-4.6": {
+          "in": 26.68,
+          "out": 133.4,
+          "cacheRead": 2.67,
+          "assumed": true
+        },
+        "claude-opus-4.7": {
+          "in": 26.68,
+          "out": 133.4,
+          "cacheRead": 2.67,
+          "assumed": true
+        },
+        "claude-opus-4.8": {
+          "in": 26.68,
+          "out": 133.4,
+          "cacheRead": 2.67,
+          "assumed": true
+        },
+        "claude-opus-5": {
+          "in": 26.68,
+          "out": 133.4,
+          "cacheRead": 2.67,
+          "assumed": true
+        },
+        "claude-haiku-4.5": {
+          "in": 5.34,
+          "out": 26.68,
+          "cacheRead": 0.53,
+          "assumed": true
+        },
+        "claude-haiku-5.5": {
+          "in": 0.53,
+          "out": 2.67,
+          "cacheRead": 0.05,
+          "assumed": true
+        }
+      }
+    },
+    "kiro-standard": {
+      "name": "kiro 正价",
+      "multiplier": 0.7,
+      "models": {
+        "claude-sonnet-5": {
+          "in": 9.34,
+          "out": 46.69,
+          "cacheRead": 0.93,
+          "assumed": true
+        },
+        "claude-sonnet-4.6": {
+          "in": 14.01,
+          "out": 70.04,
+          "cacheRead": 1.4,
+          "assumed": true
+        },
+        "claude-opus-4.6": {
+          "in": 23.35,
+          "out": 116.73,
+          "cacheRead": 2.34,
+          "assumed": true
+        },
+        "claude-opus-4.7": {
+          "in": 23.35,
+          "out": 116.73,
+          "cacheRead": 2.34,
+          "assumed": true
+        },
+        "claude-opus-4.8": {
+          "in": 23.35,
+          "out": 116.73,
+          "cacheRead": 2.34,
+          "assumed": true
+        },
+        "claude-opus-5": {
+          "in": 23.35,
+          "out": 116.73,
+          "cacheRead": 2.34,
+          "assumed": true
+        },
+        "claude-haiku-4.5": {
+          "in": 4.67,
+          "out": 23.35,
+          "cacheRead": 0.47,
+          "assumed": true
+        },
+        "claude-haiku-5.5": {
+          "in": 0.47,
+          "out": 2.33,
+          "cacheRead": 0.05,
+          "assumed": true
+        }
+      }
+    },
+    "kiro-03": {
+      "name": "kiro 0.3",
+      "multiplier": 0.3,
+      "models": {
+        "claude-sonnet-5": {
+          "in": 4.0,
+          "out": 20.01,
+          "cacheRead": 0.4,
+          "assumed": true
+        },
+        "claude-sonnet-4.6": {
+          "in": 6.0,
+          "out": 30.01,
+          "cacheRead": 0.6,
+          "assumed": true
+        },
+        "claude-opus-4.6": {
+          "in": 10.01,
+          "out": 50.03,
+          "cacheRead": 1.0,
+          "assumed": true
+        },
+        "claude-opus-4.7": {
+          "in": 10.01,
+          "out": 50.03,
+          "cacheRead": 1.0,
+          "assumed": true
+        },
+        "claude-opus-4.8": {
+          "in": 10.01,
+          "out": 50.03,
+          "cacheRead": 1.0,
+          "assumed": true
+        },
+        "claude-opus-5": {
+          "in": 10.01,
+          "out": 50.03,
+          "cacheRead": 1.0,
+          "assumed": true
+        },
+        "claude-haiku-4.5": {
+          "in": 2.0,
+          "out": 10.01,
+          "cacheRead": 0.2,
+          "assumed": true
+        },
+        "claude-haiku-5.5": {
+          "in": 0.2,
+          "out": 1.0,
+          "cacheRead": 0.02,
+          "assumed": true
+        }
+      }
+    },
+    "codex-gpt-plus": {
+      "name": "Codex-GPT Plus",
+      "multiplier": 0.16,
+      "models": {
+        "gpt-6-astra": {
+          "in": 10.67,
+          "out": 53.36,
+          "cacheRead": 1.07,
+          "assumed": false
+        },
+        "gpt-5.6-sol": {
+          "in": 5.34,
+          "out": 32.02,
+          "cacheRead": 0.53,
+          "assumed": false
+        },
+        "gpt-5.6-terra": {
+          "in": 2.13,
+          "out": 12.81,
+          "cacheRead": 0.21,
+          "assumed": false
+        },
+        "gpt-6.1-sol": {
+          "in": 2.13,
+          "out": 10.67,
+          "cacheRead": 0.21,
+          "assumed": false
+        },
+        "gpt-6-sol": {
+          "in": 2.13,
+          "out": 10.67,
+          "cacheRead": 0.21,
+          "assumed": false
+        }
+      }
+    },
+    "codex-gpt-pro-max": {
+      "name": "Codex-GPT Pro max",
+      "multiplier": 0.4,
+      "models": {
+        "gpt-6-astra": {
+          "in": 26.68,
+          "out": 133.4,
+          "cacheRead": 2.67,
+          "assumed": false
+        },
+        "gpt-5.6-sol": {
+          "in": 13.34,
+          "out": 80.04,
+          "cacheRead": 1.33,
+          "assumed": false
+        },
+        "gpt-5.6-terra": {
+          "in": 5.34,
+          "out": 32.02,
+          "cacheRead": 0.53,
+          "assumed": false
+        },
+        "gpt-6.1-sol": {
+          "in": 5.34,
+          "out": 26.68,
+          "cacheRead": 0.53,
+          "assumed": false
+        },
+        "gpt-6-sol": {
+          "in": 5.34,
+          "out": 26.68,
+          "cacheRead": 0.53,
+          "assumed": false
+        }
+      }
+    },
+    "high-cache": {
+      "name": "高缓存不降智",
+      "multiplier": 0.55,
+      "models": {
+        "claude-sonnet-5": {
+          "in": 7.34,
+          "out": 36.69,
+          "cacheRead": 0.73,
+          "assumed": true
+        },
+        "claude-sonnet-4.6": {
+          "in": 11.01,
+          "out": 55.03,
+          "cacheRead": 1.1,
+          "assumed": true
+        },
+        "claude-opus-4.6": {
+          "in": 18.34,
+          "out": 91.71,
+          "cacheRead": 1.83,
+          "assumed": true
+        },
+        "claude-opus-4.7": {
+          "in": 18.34,
+          "out": 91.71,
+          "cacheRead": 1.83,
+          "assumed": true
+        },
+        "claude-opus-4.8": {
+          "in": 18.34,
+          "out": 91.71,
+          "cacheRead": 1.83,
+          "assumed": true
+        },
+        "claude-opus-5": {
+          "in": 18.34,
+          "out": 91.71,
+          "cacheRead": 1.83,
+          "assumed": true
+        },
+        "claude-haiku-4.5": {
+          "in": 3.67,
+          "out": 18.34,
+          "cacheRead": 0.37,
+          "assumed": true
+        },
+        "claude-haiku-5.5": {
+          "in": 0.37,
+          "out": 1.83,
+          "cacheRead": 0.04,
+          "assumed": true
+        }
+      }
+    },
+    "gemini-antigravity": {
+      "name": "Gemini 反重力",
+      "multiplier": 0.45,
+      "models": {
+        "gemini-3.1-pro": {
+          "in": 6.0,
+          "out": 36.02,
+          "cacheRead": 0.6,
+          "assumed": false
+        },
+        "gemini-3.8-flash": {
+          "in": 2.25,
+          "out": 11.26,
+          "cacheRead": 0.23,
+          "assumed": false
+        }
+      }
+    },
+    "gemini-official": {
+      "name": "Gemini 官转",
+      "multiplier": 2.3,
+      "models": {
+        "gemini-3.1-pro": {
+          "in": 30.68,
+          "out": 184.09,
+          "cacheRead": 3.07,
+          "assumed": false
+        },
+        "gemini-3.8-flash": {
+          "in": 11.51,
+          "out": 57.53,
+          "cacheRead": 1.15,
+          "assumed": false
+        }
+      }
+    },
+    "gemini-vertex": {
+      "name": "Gemini Vertex",
+      "multiplier": 2.3,
+      "models": {
+        "gemini-3.1-pro": {
+          "in": 30.68,
+          "out": 184.09,
+          "cacheRead": 3.07,
+          "assumed": false
+        },
+        "gemini-3.8-flash": {
+          "in": 11.51,
+          "out": 57.53,
+          "cacheRead": 1.15,
+          "assumed": false
+        }
+      }
+    },
+    "deepseek-official": {
+      "name": "deepseek 官key",
+      "multiplier": 0.6,
+      "models": {
+        "deepseek-v4.1-flash": {
+          "in": 0.6,
+          "out": 2.4,
+          "cacheRead": 0.06,
+          "assumed": false
+        },
+        "deepseek-v4-pro": {
+          "in": 0.6,
+          "out": 2.4,
+          "cacheRead": 0.06,
+          "assumed": false
+        }
+      }
+    },
+    "kimi-k3": {
+      "name": "kimi k3",
+      "multiplier": 0.25,
+      "models": {}
+    },
+    "grok-ultra": {
+      "name": "Grok Ultra",
+      "multiplier": 0.4,
+      "models": {}
+    },
+    "domestic": {
+      "name": "国模",
+      "multiplier": 0.6,
+      "models": {}
+    },
+    "image": {
+      "name": "image",
+      "multiplier": 1.0,
+      "models": {}
+    },
+    "banana": {
+      "name": "banana",
+      "multiplier": 1.0,
+      "models": {}
+    },
+    "minimax": {
+      "name": "MiniMax",
+      "multiplier": 1.0,
+      "models": {}
+    }
+  },
+  "flatByGroup": {
+    "claude-max": {
+      "claude-sonnet-5": {
+        "in": 20.01,
+        "out": 100.05,
+        "cacheRead": 2.0,
+        "assumed": false
+      },
+      "claude-sonnet-4.6": {
+        "in": 30.01,
+        "out": 150.07,
+        "cacheRead": 3.0,
+        "assumed": false
+      },
+      "claude-opus-4.6": {
+        "in": 50.03,
+        "out": 250.13,
+        "cacheRead": 5.0,
+        "assumed": false
+      },
+      "claude-opus-4.7": {
+        "in": 50.03,
+        "out": 250.13,
+        "cacheRead": 5.0,
+        "assumed": false
+      },
+      "claude-opus-4.8": {
+        "in": 50.03,
+        "out": 250.13,
+        "cacheRead": 5.0,
+        "assumed": false
+      },
+      "claude-opus-5": {
+        "in": 50.03,
+        "out": 250.13,
+        "cacheRead": 5.0,
+        "assumed": false
+      },
+      "claude-haiku-4.5": {
+        "in": 10.0,
+        "out": 50.03,
+        "cacheRead": 1.0,
+        "assumed": false
+      },
+      "claude-haiku-5.5": {
+        "in": 1.0,
+        "out": 5.0,
+        "cacheRead": 0.1,
+        "assumed": false
+      }
+    },
+    "claude-max-external": {
+      "claude-sonnet-5": {
+        "in": 20.01,
+        "out": 100.05,
+        "cacheRead": 2.0,
+        "assumed": false
+      },
+      "claude-sonnet-4.6": {
+        "in": 30.01,
+        "out": 150.07,
+        "cacheRead": 3.0,
+        "assumed": false
+      },
+      "claude-opus-4.6": {
+        "in": 50.03,
+        "out": 250.13,
+        "cacheRead": 5.0,
+        "assumed": false
+      },
+      "claude-opus-4.7": {
+        "in": 50.03,
+        "out": 250.13,
+        "cacheRead": 5.0,
+        "assumed": false
+      },
+      "claude-opus-4.8": {
+        "in": 50.03,
+        "out": 250.13,
+        "cacheRead": 5.0,
+        "assumed": false
+      },
+      "claude-opus-5": {
+        "in": 50.03,
+        "out": 250.13,
+        "cacheRead": 5.0,
+        "assumed": false
+      },
+      "claude-haiku-4.5": {
+        "in": 10.0,
+        "out": 50.03,
+        "cacheRead": 1.0,
+        "assumed": false
+      },
+      "claude-haiku-5.5": {
+        "in": 1.0,
+        "out": 5.0,
+        "cacheRead": 0.1,
+        "assumed": false
+      }
+    },
+    "enterprise-kiro": {
+      "claude-sonnet-5": {
+        "in": 10.67,
+        "out": 53.36,
+        "cacheRead": 1.07,
+        "assumed": true
+      },
+      "claude-sonnet-4.6": {
+        "in": 16.01,
+        "out": 80.04,
+        "cacheRead": 1.6,
+        "assumed": true
+      },
+      "claude-opus-4.6": {
+        "in": 26.68,
+        "out": 133.4,
+        "cacheRead": 2.67,
+        "assumed": true
+      },
+      "claude-opus-4.7": {
+        "in": 26.68,
+        "out": 133.4,
+        "cacheRead": 2.67,
+        "assumed": true
+      },
+      "claude-opus-4.8": {
+        "in": 26.68,
+        "out": 133.4,
+        "cacheRead": 2.67,
+        "assumed": true
+      },
+      "claude-opus-5": {
+        "in": 26.68,
+        "out": 133.4,
+        "cacheRead": 2.67,
+        "assumed": true
+      },
+      "claude-haiku-4.5": {
+        "in": 5.34,
+        "out": 26.68,
+        "cacheRead": 0.53,
+        "assumed": true
+      },
+      "claude-haiku-5.5": {
+        "in": 0.53,
+        "out": 2.67,
+        "cacheRead": 0.05,
+        "assumed": true
+      }
+    },
+    "kiro-standard": {
+      "claude-sonnet-5": {
+        "in": 9.34,
+        "out": 46.69,
+        "cacheRead": 0.93,
+        "assumed": true
+      },
+      "claude-sonnet-4.6": {
+        "in": 14.01,
+        "out": 70.04,
+        "cacheRead": 1.4,
+        "assumed": true
+      },
+      "claude-opus-4.6": {
+        "in": 23.35,
+        "out": 116.73,
+        "cacheRead": 2.34,
+        "assumed": true
+      },
+      "claude-opus-4.7": {
+        "in": 23.35,
+        "out": 116.73,
+        "cacheRead": 2.34,
+        "assumed": true
+      },
+      "claude-opus-4.8": {
+        "in": 23.35,
+        "out": 116.73,
+        "cacheRead": 2.34,
+        "assumed": true
+      },
+      "claude-opus-5": {
+        "in": 23.35,
+        "out": 116.73,
+        "cacheRead": 2.34,
+        "assumed": true
+      },
+      "claude-haiku-4.5": {
+        "in": 4.67,
+        "out": 23.35,
+        "cacheRead": 0.47,
+        "assumed": true
+      },
+      "claude-haiku-5.5": {
+        "in": 0.47,
+        "out": 2.33,
+        "cacheRead": 0.05,
+        "assumed": true
+      }
+    },
+    "kiro-03": {
+      "claude-sonnet-5": {
+        "in": 4.0,
+        "out": 20.01,
+        "cacheRead": 0.4,
+        "assumed": true
+      },
+      "claude-sonnet-4.6": {
+        "in": 6.0,
+        "out": 30.01,
+        "cacheRead": 0.6,
+        "assumed": true
+      },
+      "claude-opus-4.6": {
+        "in": 10.01,
+        "out": 50.03,
+        "cacheRead": 1.0,
+        "assumed": true
+      },
+      "claude-opus-4.7": {
+        "in": 10.01,
+        "out": 50.03,
+        "cacheRead": 1.0,
+        "assumed": true
+      },
+      "claude-opus-4.8": {
+        "in": 10.01,
+        "out": 50.03,
+        "cacheRead": 1.0,
+        "assumed": true
+      },
+      "claude-opus-5": {
+        "in": 10.01,
+        "out": 50.03,
+        "cacheRead": 1.0,
+        "assumed": true
+      },
+      "claude-haiku-4.5": {
+        "in": 2.0,
+        "out": 10.01,
+        "cacheRead": 0.2,
+        "assumed": true
+      },
+      "claude-haiku-5.5": {
+        "in": 0.2,
+        "out": 1.0,
+        "cacheRead": 0.02,
+        "assumed": true
+      }
+    },
+    "codex-gpt-plus": {
+      "gpt-6-astra": {
+        "in": 10.67,
+        "out": 53.36,
+        "cacheRead": 1.07,
+        "assumed": false
+      },
+      "gpt-5.6-sol": {
+        "in": 5.34,
+        "out": 32.02,
+        "cacheRead": 0.53,
+        "assumed": false
+      },
+      "gpt-5.6-terra": {
+        "in": 2.13,
+        "out": 12.81,
+        "cacheRead": 0.21,
+        "assumed": false
+      },
+      "gpt-6.1-sol": {
+        "in": 2.13,
+        "out": 10.67,
+        "cacheRead": 0.21,
+        "assumed": false
+      },
+      "gpt-6-sol": {
+        "in": 2.13,
+        "out": 10.67,
+        "cacheRead": 0.21,
+        "assumed": false
+      }
+    },
+    "codex-gpt-pro-max": {
+      "gpt-6-astra": {
+        "in": 26.68,
+        "out": 133.4,
+        "cacheRead": 2.67,
+        "assumed": false
+      },
+      "gpt-5.6-sol": {
+        "in": 13.34,
+        "out": 80.04,
+        "cacheRead": 1.33,
+        "assumed": false
+      },
+      "gpt-5.6-terra": {
+        "in": 5.34,
+        "out": 32.02,
+        "cacheRead": 0.53,
+        "assumed": false
+      },
+      "gpt-6.1-sol": {
+        "in": 5.34,
+        "out": 26.68,
+        "cacheRead": 0.53,
+        "assumed": false
+      },
+      "gpt-6-sol": {
+        "in": 5.34,
+        "out": 26.68,
+        "cacheRead": 0.53,
+        "assumed": false
+      }
+    },
+    "high-cache": {
+      "claude-sonnet-5": {
+        "in": 7.34,
+        "out": 36.69,
+        "cacheRead": 0.73,
+        "assumed": true
+      },
+      "claude-sonnet-4.6": {
+        "in": 11.01,
+        "out": 55.03,
+        "cacheRead": 1.1,
+        "assumed": true
+      },
+      "claude-opus-4.6": {
+        "in": 18.34,
+        "out": 91.71,
+        "cacheRead": 1.83,
+        "assumed": true
+      },
+      "claude-opus-4.7": {
+        "in": 18.34,
+        "out": 91.71,
+        "cacheRead": 1.83,
+        "assumed": true
+      },
+      "claude-opus-4.8": {
+        "in": 18.34,
+        "out": 91.71,
+        "cacheRead": 1.83,
+        "assumed": true
+      },
+      "claude-opus-5": {
+        "in": 18.34,
+        "out": 91.71,
+        "cacheRead": 1.83,
+        "assumed": true
+      },
+      "claude-haiku-4.5": {
+        "in": 3.67,
+        "out": 18.34,
+        "cacheRead": 0.37,
+        "assumed": true
+      },
+      "claude-haiku-5.5": {
+        "in": 0.37,
+        "out": 1.83,
+        "cacheRead": 0.04,
+        "assumed": true
+      }
+    },
+    "gemini-antigravity": {
+      "gemini-3.1-pro": {
+        "in": 6.0,
+        "out": 36.02,
+        "cacheRead": 0.6,
+        "assumed": false
+      },
+      "gemini-3.8-flash": {
+        "in": 2.25,
+        "out": 11.26,
+        "cacheRead": 0.23,
+        "assumed": false
+      }
+    },
+    "gemini-official": {
+      "gemini-3.1-pro": {
+        "in": 30.68,
+        "out": 184.09,
+        "cacheRead": 3.07,
+        "assumed": false
+      },
+      "gemini-3.8-flash": {
+        "in": 11.51,
+        "out": 57.53,
+        "cacheRead": 1.15,
+        "assumed": false
+      }
+    },
+    "gemini-vertex": {
+      "gemini-3.1-pro": {
+        "in": 30.68,
+        "out": 184.09,
+        "cacheRead": 3.07,
+        "assumed": false
+      },
+      "gemini-3.8-flash": {
+        "in": 11.51,
+        "out": 57.53,
+        "cacheRead": 1.15,
+        "assumed": false
+      }
+    },
+    "deepseek-official": {
+      "deepseek-v4.1-flash": {
+        "in": 0.6,
+        "out": 2.4,
+        "cacheRead": 0.06,
+        "assumed": false
+      },
+      "deepseek-v4-pro": {
+        "in": 0.6,
+        "out": 2.4,
+        "cacheRead": 0.06,
+        "assumed": false
+      }
+    },
+    "kimi-k3": {},
+    "grok-ultra": {},
+    "domestic": {},
+    "image": {},
+    "banana": {},
+    "minimax": {}
+  },
+  "flat": {
+    "claude-sonnet-5": {
+      "in": 4.0,
+      "out": 20.01,
+      "cacheRead": 0.4,
+      "group": "kiro-03",
+      "assumed": true
+    },
+    "claude-sonnet-4.6": {
+      "in": 6.0,
+      "out": 30.01,
+      "cacheRead": 0.6,
+      "group": "kiro-03",
+      "assumed": true
+    },
+    "claude-opus-4.6": {
+      "in": 10.01,
+      "out": 50.03,
+      "cacheRead": 1.0,
+      "group": "kiro-03",
+      "assumed": true
+    },
+    "claude-opus-4.7": {
+      "in": 10.01,
+      "out": 50.03,
+      "cacheRead": 1.0,
+      "group": "kiro-03",
+      "assumed": true
+    },
+    "claude-opus-4.8": {
+      "in": 10.01,
+      "out": 50.03,
+      "cacheRead": 1.0,
+      "group": "kiro-03",
+      "assumed": true
+    },
+    "claude-opus-5": {
+      "in": 10.01,
+      "out": 50.03,
+      "cacheRead": 1.0,
+      "group": "kiro-03",
+      "assumed": true
+    },
+    "claude-haiku-4.5": {
+      "in": 2.0,
+      "out": 10.01,
+      "cacheRead": 0.2,
+      "group": "kiro-03",
+      "assumed": true
+    },
+    "claude-haiku-5.5": {
+      "in": 0.2,
+      "out": 1.0,
+      "cacheRead": 0.02,
+      "group": "kiro-03",
+      "assumed": true
+    },
+    "gpt-6-astra": {
+      "in": 10.67,
+      "out": 53.36,
+      "cacheRead": 1.07,
+      "group": "codex-gpt-plus",
+      "assumed": false
+    },
+    "gpt-5.6-sol": {
+      "in": 5.34,
+      "out": 32.02,
+      "cacheRead": 0.53,
+      "group": "codex-gpt-plus",
+      "assumed": false
+    },
+    "gpt-5.6-terra": {
+      "in": 2.13,
+      "out": 12.81,
+      "cacheRead": 0.21,
+      "group": "codex-gpt-plus",
+      "assumed": false
+    },
+    "gpt-6.1-sol": {
+      "in": 2.13,
+      "out": 10.67,
+      "cacheRead": 0.21,
+      "group": "codex-gpt-plus",
+      "assumed": false
+    },
+    "gpt-6-sol": {
+      "in": 2.13,
+      "out": 10.67,
+      "cacheRead": 0.21,
+      "group": "codex-gpt-plus",
+      "assumed": false
+    },
+    "gemini-3.1-pro": {
+      "in": 6.0,
+      "out": 36.02,
+      "cacheRead": 0.6,
+      "group": "gemini-antigravity",
+      "assumed": false
+    },
+    "gemini-3.8-flash": {
+      "in": 2.25,
+      "out": 11.26,
+      "cacheRead": 0.23,
+      "group": "gemini-antigravity",
+      "assumed": false
+    },
+    "deepseek-v4.1-flash": {
+      "in": 0.6,
+      "out": 2.4,
+      "cacheRead": 0.06,
+      "group": "deepseek-official",
+      "assumed": false
+    },
+    "deepseek-v4-pro": {
+      "in": 0.6,
+      "out": 2.4,
+      "cacheRead": 0.06,
+      "group": "deepseek-official",
+      "assumed": false
+    }
+  }
+}
