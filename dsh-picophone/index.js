@@ -41,7 +41,12 @@ export const name = 'dsh-picophone';
 export const inject = ['tools'];
 
 const DEFAULTS = {
-  root: 'C:\\Users\\Chen\\Desktop\\Pico\\PicoPhone',
+  // 本机适配（2026-10-25）：环境变量 > 作者路径（存在才用）> 从本文件位置退两级推导。
+  // 只留写死值的话，换一台机器就整个台架不可用（root 不存在，工具全部指向空气）。
+  root: process.env.PICOPHONE_ROOT
+    || (existsSync('C:\\Users\\Chen\\Desktop\\Pico\\PicoPhone')
+      ? 'C:\\Users\\Chen\\Desktop\\Pico\\PicoPhone'
+      : path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..')),
   repo: null,
   tempRoot: null,
   python: 'python',

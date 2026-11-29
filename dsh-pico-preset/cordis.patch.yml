@@ -162,9 +162,10 @@
               customSkillDirs:
                 - !!js process.getBuiltinModule('node:path').join(process.getBuiltinModule('node:path').dirname(process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('@deepseek-ai/dsh-agent-preset/package.json')), 'skills')
                 # 台架技能 pico-rig：只挂在本模式。⚠️ 用【字面绝对路径】：本预设挂在 profile 侧，而 !!js 的 baseUrl 是 dsh 安装目录 ⇒ createRequire 解析不到 profile 里的 dsh-picophone（2026-10-11 实测：写 !!js 会导致整个预设加载失败）
-                - C:\Users\Chen\Desktop\Pico\PicoPhone\dsh-plugins\dsh-picophone\skills
+                # 本机适配（2026-10-25）：指回本机 dsh-plugins（Chen 的路径在本机不存在）
+                - C:\Users\Rain\AppData\Local\Temp\PicoPhone\dsh-plugins\dsh-picophone\skills
                 # 图形化技能 gui：dsh-gui 拆出来后的规则书（选层顺序 / 三级恢复 / 坑位）
-                - C:\Users\Chen\Desktop\Pico\PicoPhone\dsh-plugins\dsh-gui\skills
+                - C:\Users\Rain\AppData\Local\Temp\PicoPhone\dsh-plugins\dsh-gui\skills
           - id: tool-skill
             name: '@deepseek-ai/dsh-tool-skill'
           - id: tool-presentation
@@ -189,5 +190,8 @@
             name: dsh-picophone
             config:
               profileName: web
+              # 本机适配（2026-11-20）：PATH 上第一个 python 是商店存根
+              # （WindowsApps\python.exe，版本 0.0.0.0，不出任何输出）⇒ 指到便携版。
+              python: C:\Users\Rain\.pico-sdk\python\3.12.15\python.exe
               # 2026-10-18：让 pico_git 用工作区内那份 token（沙箱里读不到  外的东西更方便）
               gitTokenFile: C:\Users\Chen\Desktop\Pico\PicoPhone\dsh-plugins\.certs\git-token

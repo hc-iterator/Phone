@@ -55,9 +55,17 @@ const EXPIRE_MS = 10 * 60_000;
 
 /**
  * 常驻审批岗：任何重启都必须通知这个对话并取得它的同意（用户 2026-10-31 要求）。
- * 写死 session id —— 对话标题是「重启审批员」。它不在线时靠 resolveAgent 唤醒。
+ * 本机适配（2026-10-25）：可绑定 —— 优先读 %LOCALAPPDATA%\dsh-restart\approval-session.txt，
+ * 其次 DSH_APPROVAL_SESSION，最后才回落到写死的 id。换对话不用改源码。
  */
-const APPROVAL_SESSION = 'session-a58366b8-c5f6-4d39-8cdb-bfda148d5cc2';
+const APPROVAL_SESSION = (() => {
+  try {
+    const p = path.join(process.env.LOCALAPPDATA || '', 'dsh-restart', 'approval-session.txt');
+    const id = String(fs.readFileSync(p, 'utf8')).trim();
+    if (id.startsWith('session-')) return id;
+  } catch { /* 没有绑定文件就用下面的 */ }
+  return process.env.DSH_APPROVAL_SESSION || 'session-a58366b8-c5f6-4d39-8cdb-bfda148d5cc2';
+})();
 
 /*
  * 2026-11-14 改进（采纳「Rain 那台」的交接建议）：
@@ -96,8 +104,12 @@ function approvalAlive(id) {
 }
 
 const PWSH = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe';
-const NODE = 'C:\\Program Files\\nodejs\\node.exe';
-const BIN = 'C:\\Users\\Chen\\AppData\\Roaming\\npm\\node_modules\\@deepseek-ai\\dsh\\lib\\bin.js';
+// 本机适配（2026-10-25）：这两个值绝不能写死。写死作者的 APPDATA 时，doer 会在
+// 杀掉宿主后去启动一个不存在的 bin.js —— 结果是"重启完再也回不来"。
+const NODE = process.execPath || 'C:\\Program Files\\nodejs\\node.exe';
+const BIN = (typeof process.argv[1] === 'string' && process.argv[1].endsWith('bin.js'))
+  ? process.argv[1]
+  : path.join(process.env.APPDATA || '', 'npm', 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js');
 
 // ── 纯函数（可单测） ────────────────────────────────────────────────────
 
@@ -241,6 +253,16 @@ function scheduleRestart() {
     // 只排到 2099（永不自触发），紧接着 /run 一次，doer 跑完自删 ⇒ 结构上不可能出现第二次。
     execFileSync('schtasks', ['/create', '/tn', TASK, '/tr', 'wscript.exe //B //Nologo ' + VBS,
       '/sc', 'once', '/sd', '2099/12/31', '/st', '23:59', '/f'], { encoding: 'utf8', timeout: 20000, windowsHide: true });
+    // 2026-11-15 实测：schtasks 建出来的任务默认 DisallowStartIfOnBatteries=true，
+    // 笔记本一旦在电池供电，任务就一直 Queued、永远不执行 —— 用户看到的是"点了重启，一次都没重启"。
+    // 这里把两条电池限制关掉（尽力而为：失败不阻断，后面还有 /run）。
+    try {
+      execFileSync(PWSH, ['-NoProfile', '-NonInteractive', '-Command',
+        "$s=(Get-ScheduledTask -TaskName '" + TASK + "').Settings;" +
+        '$s.DisallowStartIfOnBatteries=$false;$s.StopIfGoingOnBatteries=$false;' +
+        "Set-ScheduledTask -TaskName '" + TASK + "' -Settings $s | Out-Null"], { encoding: 'utf8', timeout: 20000, windowsHide: true });
+      log('battery restrictions cleared');
+    } catch (e) { log('clear battery restrictions failed: ' + (e && e.message ? e.message : String(e))); }
     execFileSync('schtasks', ['/run', '/tn', TASK], { encoding: 'utf8', timeout: 20000, windowsHide: true });
     log('scheduled: schtasks 2099 + run once');
     return { ok: true };
@@ -483,6 +505,19 @@ export function apply(ctx) {
     return best;
   };
 
+  // 本机适配（2026-10-25）：判断审批岗是否真实存在（有活动 Agent，或磁盘上有会话目录）。
+  const approvalSessionExists = () => {
+    try {
+      if (hasAgent(APPROVAL_SESSION)) return true;
+      const home = process.env.DSH_HOME || path.join(os.homedir(), '.dsh');
+      const root = path.join(home, 'sessions');
+      for (const ws of fs.readdirSync(root, { withFileTypes: true })) {
+        if (!ws.isDirectory()) continue;
+        if (fs.existsSync(path.join(root, ws.name, APPROVAL_SESSION))) return true;
+      }
+    } catch { /* 查不到就当不存在 */ }
+    return false;
+  };
   const busySessions = (requester) => {    const union = new Set();
     let items = [];
     // 2026-10-31 实测：三轮重启请求都报"目标=0"，而目标会话当时明明在跑子 agent。
@@ -668,6 +703,9 @@ export function apply(ctx) {
       const next = Object.assign({}, st, {
       phase: 'committed',
       tokenUsed: true,
+      // 2026-11-28：记下"这一次"提交的时刻。回放时用它挡住【上一次重启留下的旧结果文件】
+      // —— 否则新宿主会拿上一轮的 oldPid/newPid 发一条"重启完成"，用户看到过期 pid。
+      committedAt: new Date().toISOString(),
       // 「重启完成」不必再告诉重启审批员：它已经投过票、也知道自己批的是什么。
       // 每重启一次就给它推一条"重启完成"是纯噪声（用户 2026-10-31 明确要求去掉）。
       pendingNotify: st.targets.concat(st.requester).filter((id) => id && id !== approvalSession()),
@@ -826,32 +864,59 @@ export function apply(ctx) {
   }, 30000);
   try { timer.unref(); } catch {}
 
-  // 重启后回放：把「重启完成」告诉所有被通知者 + 发起者
-  // 2026-10-31：原来只在挂载后 5 秒试一次。实测重启完成时各会话可能还没「活」过来，
-  // relay 查不到 Agent ⇒ 通知永远送不到（用户："看来消息没有送达啊"）。
-  // ⇒ 改成 5s / 20s / 45s 三次重试，**送成功了才清 pendingNotify**，失败留着下次再试。
+  // ───────────────────────────────────────────────────────────────────────
+  // 【已合并到 dsh-session-resume】2026-11-28
+  //
+  // 这里原本是"重启完成后回放通知"（下面整块保留为注释，随时可回滚）。
+  // 为什么停用：同一次重启，`dsh-session-resume` 会发【自动恢复】唤醒会话，
+  // 本插件又发【重启完成】再唤醒一次 ⇒ 用户连续收到两轮（"双层回执"）。
+  //
+  // 现在的分工：
+  //   · 本插件只负责：调度重启、写 result.json（oldPid/newPid/up）、
+  //     在 state.json 里留 pendingNotify / targets / requester / committedAt。
+  //   · 发送全交给 resume：它把「自动恢复」与「重启结果」取并集，合成
+  //     **一条 steer**，正文里带上 pid 变化。
+  //   · resume 投递成功后，负责把本插件的 state 置 phase='done' 并清空 pendingNotify。
+  //
+  // 如果哪天要恢复本插件的自主通知：解注释下面的代码即可，但务必同时关掉
+  // resume 里的合并投递，否则又回到双唤醒。
+  // ───────────────────────────────────────────────────────────────────────
+  /*
   const replay = (attempt) => {
     const st = readState();
     if (!st || st.phase !== 'committed' || !Array.isArray(st.pendingNotify) || st.pendingNotify.length === 0) return;
-    let res = null;
-    try { res = JSON.parse(fs.readFileSync(RESULT, 'utf8')); } catch (e) { res = null; }
-    const summary = res ? '重启完成：旧 pid ' + res.oldPid + ' → 新 pid ' + res.newPid + '，监听=' + res.up : '重启完成（未读到结果文件）';
+    let res = null; let resMtime = 0;
+    try { res = JSON.parse(fs.readFileSync(RESULT, 'utf8')); resMtime = fs.statSync(RESULT).mtimeMs; } catch (e) { res = null; }
+    const committedAt = Date.parse(st.committedAt || st.approvedAt || st.at || 0) || 0;
+    if (!res || resMtime <= committedAt) {
+      // 结果文件还没被这一次的 doer 写出来 —— 等下一轮，绝不能拿旧结果充数
+      log('replay#' + attempt + ' 结果未就绪（mtime=' + new Date(resMtime).toISOString() + ' ≤ committedAt=' + new Date(committedAt).toISOString() + '），等下一轮');
+      if (attempt < 5) {
+        const wait = [15000, 25000, 25000, 30000][attempt - 1] || 30000;
+        const t = setTimeout(() => replay(attempt + 1), wait);
+        try { t.unref(); } catch {}
+      }
+      return;
+    }
+    const summary = '重启完成：旧 pid ' + res.oldPid + ' → 新 pid ' + res.newPid + '，监听=' + res.up;
     const still = [];
     for (const sid of st.pendingNotify) {
-      if (sid === approvalSession()) continue; // 审批员不收「重启完成」；见 writeState 处的说明
-      const r = relay(sid, 'notice', summary, st.requester, 'turn'); // 重启结果：排到下一回合，不打断
+      if (sid === approvalSession()) continue; // 审批员不收「重启完成」
+      const r = relay(sid, 'notice', summary, st.requester, 'turn');
       if (!r.ok) still.push(sid);
     }
     log('replay#' + attempt + ' pending=' + st.pendingNotify.length + ' 未送达=' + still.length);
     if (still.length === 0) {
       writeState(Object.assign({}, st, { phase: 'done', pendingNotify: [] }));
-    } else if (attempt < 3) {
-      const t = setTimeout(() => replay(attempt + 1), attempt === 1 ? 15000 : 25000);
+    } else if (attempt < 5) {
+      const wait = [15000, 25000, 25000, 30000][attempt - 1] || 30000;
+      const t = setTimeout(() => replay(attempt + 1), wait);
       try { t.unref(); } catch {}
     }
   };
   const replayTimer = setTimeout(() => replay(1), 5000);
   try { replayTimer.unref(); } catch {}
+  */
 
   // 用户命令：/restartdsh（0 延时、不走表决）
   try {
