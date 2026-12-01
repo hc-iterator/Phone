@@ -66,5 +66,7 @@ ok('6 非法并发上限被拒', bad && bad.ok === false);
 const good = T.validateSessionSettings({ maxSubagents: 4 });
 ok('6b 合法值通过', good && good.ok === true && good.value.maxSubagents === 4);
 
-console.log(`\n合计 ${pass} 通过 / ${fail} 失败；目录 ${home}`);
-process.exit(fail === 0 ? 0 : 1);
+const total = pass + fail;
+console.log(`目录 ${home}`);
+console.log(`RESULT: ${pass}/${total} passed`);
+process.exit(pass === total ? 0 : 1);

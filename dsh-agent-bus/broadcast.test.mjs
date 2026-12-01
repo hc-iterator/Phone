@@ -10,7 +10,11 @@
  * 跑法：node broadcast.test.mjs   （或 node --test broadcast.test.mjs）
  */
 
-import { test } from 'node:test';
+import { test as __nodeTest } from 'node:test';
+let __pass = 0;
+let __total = 0;
+const test = (name, fn) => { __total += 1; return __nodeTest(name, async (...a) => { const r = await fn(...a); __pass += 1; return r; }); };
+process.on('exit', () => { console.log(`\nRESULT: ${__pass}/${__total} passed`); });
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as os from 'node:os';

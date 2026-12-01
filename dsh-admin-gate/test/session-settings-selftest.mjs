@@ -52,5 +52,7 @@ const before = fs.readFileSync(path.join(home, 'session-settings', `${SID}.json`
 const bad = T.validateSessionSettings({ identity: 'nope' });
 ok('10 非法值不写盘', bad.ok === false && fs.readFileSync(path.join(home, 'session-settings', `${SID}.json`), 'utf8') === before);
 
-console.log(`\n合计 ${pass} 通过 / ${fail} 失败；目录 ${path.join(home, 'session-settings')}`);
-process.exit(fail === 0 ? 0 : 1);
+const total = pass + fail;
+console.log(`目录 ${path.join(home, 'session-settings')}`);
+console.log(`RESULT: ${pass}/${total} passed`);
+process.exit(pass === total ? 0 : 1);

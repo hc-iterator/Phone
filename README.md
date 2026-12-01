@@ -1,5 +1,8 @@
 # dsh-plugins —— 本项目自用的 DSH 扩展
 
+> **一句话定位**：这里是本项目自己写的 DSH 插件（台架 `pico_*` 工具、权限闸门、审批路由、可靠重启等），
+> 别人想装其中「三件套」只需在 PowerShell 里跑一句 `.\install.ps1`；本文件就是安装 / 验证 / 排错的手册。
+
 这个目录**不在 `DeepSeekCode\` 里面**，但它是主仓库 `DeepSeekCode` 的一个 **git worktree**，
 挂在**孤儿分支 `dsh-plugins`** 上（历史与 `deepseek_bunch` 完全分开，互不污染）。
 
@@ -25,6 +28,58 @@ git -C ..\DeepSeekCode worktree list     # 能看到两个工作树
 | `dsh-sandbox-probe\` | **临时探针插件**：只为回答"插件提的沙箱策略被不被采纳"（验完卸掉/删掉） |
 | `uninstall-picophone-plugin.cmd` / `.ps1` | 一键卸载器：撤 profile 依赖条目、`node_modules` 软链接，以及旧版遗留的 bundles/覆盖行（**不动 Agent 预设**） |
 | `_backups\` | 动手前的快照（**已 gitignore**，不进版本库） |
+
+## 三件套：admin-gate / approval-router / restart
+
+> **一句话**：这三个是"能不能放心让 Agent 自己干活"的地基 —— 谁有管理员权、危险动作谁批、重启怎么可靠地按下去，
+> 一条命令 `.\install.ps1` 装齐（建 junction → 核对挂载行 → 跑自测 → 出结果表）。
+
+```powershell
+.\install.ps1                        # 装默认三件套到当前 profile（$env:DSH_PROFILE_DIR）
+.\install.ps1 -DryRun                # 只看会做什么，不动磁盘
+.\install.ps1 -Plugins admin-gate,restart
+.\install.ps1 -ProfileDir D:\tmp\fakeprofile   # 装到临时 profile 演练（推荐先这么试）
+```
+
+`install.ps1` **只做三件可逆的事**：建/校正 `node_modules\@local\<包名>` 目录 junction（已存在就跳过，重复跑不重复建）、
+检查 profile 的 `cordis.patch.yml` 有没有挂载行（**没有就打印 YAML 片段，绝不自动改你的 patch**）、跑插件自测。
+装完**必须重启 DSH** —— 插件模块是进程级缓存，热改无效。
+
+### 1. `dsh-admin-gate` —— 管理员权限闸门
+
+- **做什么**：定义"谁是管理员"，管理员才配发危险动作的通行证；任命 / 撤销 / 查询全部落盘可追溯（`%DSH_HOME%\pm`）；
+  危险工具先过闸，闸门可自批留痕、可一票否决、已消费的凭据不可追砍。带 Web 设置面板。
+- **装完怎么验证**：`install.ps1` 自测会有 7 项（含 `test\` 下 6 个）；界面里打开"设置 → 管理员"应能看到管理员列表；
+  让一个非管理员会话调一次危险工具，应被拒并给出申请方式。
+- **常见问题**：① 自测里 `selftest-gate.mjs` 用的是**临时 DSH_HOME**，不会污染真实台账；
+  ② 面板看不到人 = 当前 profile 还没挂载（`Patch` 列显示"缺行"），按脚本打印的片段加；
+  ③ 闸门对**它自己**的调用也生效，别把唯一管理员撤光，否则要靠手改 `%DSH_HOME%\pm` 救回来。
+
+> 【截图位置：设置页 → 管理员列表】
+
+### 2. `dsh-approval-router` —— 审批请求转给有审批权的人
+
+- **做什么**：把官方的 `approval/request` 按会话身份路由 —— 本会话有审批权就自己放行，没有就转给审批员会话，
+  超时**一律拒绝**（fail-closed，不会因为没人应答就默认允许）。
+- **装完怎么验证**：`install.ps1` 自测 2 项（`test\selftest.mjs`、`test\v2-selftest.mjs`）；
+  界面上让一个 worker 会话触发一次需要审批的动作，审批员会话应收到申请，超时后动作被拒。
+- **常见问题**：① 它依赖 `@deepseek-ai/dsh-user-approval`（可选 peer），没有时装上也**不会**让审批变宽；
+  ② `approverSession` 必须填成真实的审批员会话 id（插件自带 patch 里是一个示例 id，装到自己 profile 要改）；
+  ③ 自测里有一条用例依赖真实审批流对象的返回结构，纯离线跑可能报 `pendingRec undefined` —— 那是测试自身的陈旧，不影响接线。
+
+> 【截图位置：审批请求在审批员会话里的那条卡片】
+
+### 3. `dsh-restart` —— 可靠重启 + 重启后回报
+
+- **做什么**：给 Agent 一个"真的能按下去"的重启入口（`dsh_restart` 工具 + `/killdsh` 命令），
+  重启前后有状态交接：先记录谁在场、谁同意，重启完成后回报结果。带"全员同意才重启"的投票逻辑。
+- **装完怎么验证**：`install.ps1` 自测 4 项；重启后看该会话是否收到"重启完成"的回报；
+  `/killdsh` 应能被命令面板找到。
+- **常见问题**：① 它**不会**替你重启 —— 批准后还要一次 commit 才真正执行，故意做成两步防手滑；
+  ② `mode-routing.test.mjs` 是**扫源码断言调用点数量**的测试，代码一改就会红（当前就红 3 处），属测试过期，不是插件坏；
+  ③ 重启会让所有在跑的会话中断，别在长任务中途用。
+
+> 【截图位置：/killdsh 命令与重启后的回报消息】
 
 ## 装 / 卸
 

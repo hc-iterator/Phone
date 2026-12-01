@@ -61,5 +61,7 @@ let snap4 = null;
 try { snap4 = T.buildIdentitySnapshot(); } catch (err) { snap4 = 'threw'; }
 ok('6 坏文件不影响建快照', snap4 instanceof Map && snap4.size === 1 && snap4.has(SID), String(snap4 instanceof Map ? `size=${snap4.size}` : snap4));
 
-console.log(`\n合计 ${pass} 通过 / ${fail} 失败；目录 ${home}`);
-process.exit(fail === 0 ? 0 : 1);
+const total = pass + fail;
+console.log(`目录 ${home}`);
+console.log(`RESULT: ${pass}/${total} passed`);
+process.exit(pass === total ? 0 : 1);

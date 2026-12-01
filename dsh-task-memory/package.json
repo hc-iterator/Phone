@@ -1,0 +1,20 @@
+{
+  "name": "@local/dsh-task-memory",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Task-level memory: a task boundary is the compression unit; closing a task writes a three-layer retention card plus an external raw pointer.",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "meta": {
+    "title": "Task Memory",
+    "description": "任务级记忆压缩：任务关闭即生成保留卡，过程原文留在外部日志，可 recall 读回。"
+  }
+}

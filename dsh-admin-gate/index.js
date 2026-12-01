@@ -38,6 +38,21 @@ export const inject = {
 const AUTHORIZER = 'session-b1774d91-62e0-47e0-aa6a-b98c406ad7f1';
 
 const DSH_HOME = process.env.DSH_HOME || path.join(os.homedir(), '.dsh');
+// ── 插件页配置（Config schema）─────────────────────────────────────────────
+// 工作区插件不在 dsh 的 node_modules 里，裸包名 @deepseek-ai/schemastery 解析不到，
+// 所以按 dsh 安装位置用绝对 file:// 动态导入；解析失败就退化成"没有 schema"（插件照常运行）。
+const __schema = await (async () => {
+  const appData = process.env.APPDATA || '';
+  if (!appData) return null;
+  const file = appData + '/npm/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/schemastery/lib/index.mjs';
+  try { return (await import('file:///' + file.replace(/\\/g, '/'))).default; } catch { return null; }
+})();
+export const Config = __schema ? __schema.object({
+  legacyGateTools: __schema.boolean().default(false)
+    .description('是否注册旧的 gate_* 工具（gate_request/gate_decide/gate_status 等）。关着时危险操作仍由工具执行前的拦截挡下，只是不再暴露这些工具。'),
+  enforce: __schema.boolean().default(true)
+    .description('是否启用 tools/pre-execute 拦截（危险操作/子代理白名单/单步上限/并行排队）。设为 false 时保留身份注入与会话设置，但不再拦截任何工具调用。'),
+}) : undefined;
 const PM_DIR = path.join(DSH_HOME, 'pm');
 const STATE_FILE = path.join(PM_DIR, 'state.json');
 const AUDIT_FILE = path.join(PM_DIR, 'audit.jsonl');
@@ -706,6 +721,8 @@ function normalizeSessionId(input) {
 export function apply(ctx, config) {
   // legacyGateTools=false（默认）时不再注册 7 个 gate_* 工具；改成 true 可恢复。
   const legacyGateTools = !!(config && config.legacyGateTools === true);
+  // enforce=false：保留身份注入/会话设置，但停掉全部 tools/pre-execute 拦截。
+  const enforceHooks = !(config && config.enforce === false);
   ensureDir();
   log('apply: enter');
 
@@ -960,6 +977,7 @@ export function apply(ctx, config) {
   // 工具执行前硬拦：危险操作没有有效 gate_ok 就拒绝
   try {
     ctx.effect(() => ctx.on('tools/pre-execute', async (exec, next) => {
+      if (!enforceHooks) return next();
       const op = gate.classifyOp(exec && exec.name, exec && exec.arguments);
       if (!op) return next();
       const agentId = String((exec && exec.agent && exec.agent.id) || '');
@@ -1035,6 +1053,7 @@ export function apply(ctx, config) {
   try {
     ctx.effect(() => ctx.on('tools/pre-execute', async (exec, next) => {
       try {
+        if (!enforceHooks) return next();
       const agentId = String((exec && exec.agent && exec.agent.id) || '');
       const name = String((exec && exec.name) || '');
       const st = agentId ? readSessionSettings(agentId) : {};
@@ -1128,6 +1147,7 @@ export function apply(ctx, config) {
   try {
     ctx.effect(() => ctx.on('tools/pre-execute', async (exec, next) => {
       try {
+        if (!enforceHooks) return next();
         const agentId = String((exec && exec.agent && exec.agent.id) || '');
         if (!agentId) return next();
         const st = readSessionSettings(agentId);

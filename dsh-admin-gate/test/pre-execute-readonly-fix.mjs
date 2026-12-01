@@ -104,5 +104,7 @@ for (const h of allPreExecute) {
 ok('5 maxToolCallsPerStep 不抛', threw2 === '', threw2);
 ok('5b 第二次调用被拒（上限 1）', denied !== null, JSON.stringify(denied));
 
-console.log(`\n合计 ${pass} 通过 / ${fail} 失败；目录 ${home}`);
-process.exit(fail === 0 ? 0 : 1);
+const total = pass + fail;
+console.log(`目录 ${home}`);
+console.log(`RESULT: ${pass}/${total} passed`);
+process.exit(pass === total ? 0 : 1);
