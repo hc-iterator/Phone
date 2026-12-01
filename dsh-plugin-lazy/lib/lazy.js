@@ -166,13 +166,23 @@ export function createLazyCore(options) {
     }));
   }
 
-  async function toggle(id, enabled, { force = false, userConfirmed = false } = {}) {
+  async function toggle(id, enabled, { force = false, userConfirmed = false, trustedFromUser = false } = {}) {
     const listNow = await entries();
     const entry = findEntry(listNow, id);
     if (!entry) return { ok: false, reason: 'not-found', text: `找不到插件条目：${id}` };
     if (isSelf(entry.moduleName)) return { ok: false, reason: 'self', text: '插件不能卸载/重载自己' };
-    if (!enabled && isDenied(entry.moduleName) && !(force && userConfirmed)) {
-      return { ok: false, reason: 'core', text: `${entry.moduleName} 属于核心包，默认拒绝（需 force + 用户确认）` };
+    /*
+     * 2026-11-21（阶段0-P0-2）：核心包保护原来只看 force + userConfirmed，
+     * 而这两个值由**调用方（agent）自己传** —— agent 想卸核心包，自己填 true 就行。
+     * 现在加第二个条件：来源必须是"用户 GUI 通道"（trustedFromUser，由宿主执行上下文给，
+     * 不是工具参数）。拿不到就按"非用户"处理，fail-closed。
+     */
+    if (!enabled && isDenied(entry.moduleName) && !(force && userConfirmed && trustedFromUser)) {
+      return {
+        ok: false,
+        reason: 'core',
+        text: `${entry.moduleName} 属于核心包，只允许用户在本机设置页操作（agent 自报 force/userConfirmed 无效）`,
+      };
     }
     if (inFlight.has(String(entry.entryId))) return { ok: false, reason: 'inflight', text: `${entry.entryId} 正在处理中，忽略重复请求` };
 

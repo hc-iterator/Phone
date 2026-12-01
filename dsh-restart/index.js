@@ -638,9 +638,34 @@ export function apply(ctx) {
       try { audit.noteRequest({ by: requester, note: args && args.note, targets: st.targets }); } catch { /* 审计失败不影响重启 */ }
 
       if (targets.length === 0) {
+        /*
+         * 2026-11-21（阶段0-P0-4）：这里原来只写 phase，**不写 approvedAt** ——
+         * 而 canCommit 的 10 分钟过期就是看 approvedAt 的，于是"没有其它会话"这条路径
+         * 批准出来的状态永不过期。现在补上时间戳、审批记录和台账。
+         * 时间用 ISO 字符串：canCommit 走 Date.parse(state.approvedAt)，
+         * 草案里写的 Date.now()（数字）会让 Date.parse 拿到 NaN ⇒ 过期判断失效。
+         */
         st.phase = 'approved';
+        st.approvedAt = new Date().toISOString();
+        st.approvals = [{ by: 'auto:no-busy-targets', at: st.approvedAt }];
         writeState(st);
-        return { ok: true, phase: 'approved', targets: [], text: '没有其它正在干活的会话，表决为空 ⇒ 已批准。调用 dsh_restart_commit 执行（只能提交一次）。' };
+        try {
+          audit.append({
+            at: st.approvedAt,
+            kind: 'decision',
+            by: 'auto:no-busy-targets',
+            outcome: 'approved',
+            reason: 'no busy targets',
+            targets: [],
+          });
+        } catch { /* 台账失败不影响重启 */ }
+        return {
+          ok: true,
+          phase: 'approved',
+          targets: [],
+          approvedAt: st.approvedAt,
+          text: '没有其它正在干活的会话，表决为空 ⇒ 已批准（已记 approvedAt 与台账，10 分钟后过期）。调用 dsh_restart_commit 执行（只能提交一次）。',
+        };
       }
 
       const notified = notifyTargets(targets, 'request',

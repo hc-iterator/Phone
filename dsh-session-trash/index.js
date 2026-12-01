@@ -423,7 +423,12 @@ export function sweep(ctx) {
       removed.push(sessionId);
     }
   }
-  if (removed.length > 0) save(state);
+  if (removed.length > 0) {
+    // 阶段0-P0-1：sweep 没有调用方可以收错误码，但写盘失败必须留下痕迹，
+    // 否则"清掉了 3 条"的日志会和磁盘上的旧记录矛盾。
+    const w = save(state);
+    if (!w.ok) console.error('[session-trash] 过期清理写状态失败:', w.error);
+  }
   return removed;
 }
 

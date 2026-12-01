@@ -18,6 +18,21 @@ export const name = '@local/dsh-plugin-lazy';
 export const inject = { tools: { required: true }, pluginManager: { required: false }, timer: { required: false } };
 
 const LOG_FILE = path.join(os.tmpdir(), 'dsh-plugin-lazy', 'log.txt');
+// ── 插件页配置（Config schema）─────────────────────────────────────────────
+// 工作区插件不在 dsh 的 node_modules 里，裸包名 @deepseek-ai/schemastery 解析不到，
+// 所以按 dsh 安装位置用绝对 file:// 动态导入；解析失败就退化成"没有 schema"（插件照常运行）。
+const __schema = await (async () => {
+  const appData = process.env.APPDATA || '';
+  if (!appData) return null;
+  const file = appData + '/npm/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/schemastery/lib/index.mjs';
+  try { return (await import('file:///' + file.replace(/\\/g, '/'))).default; } catch { return null; }
+})();
+export const Config = __schema ? __schema.object({
+  idleMinutes: __schema.number().default(DEFAULT_IDLE_MIN)
+    .description('有工具映射的插件，多少分钟没被调用就自动卸载；填 0 表示关闭自动卸载（下面仍然可以手动卸载）。'),
+  pluginTools: __schema.dict(__schema.array(__schema.string())).default({})
+    .description('插件名 → 工具名数组 的映射，用来判断"这个插件最近有没有被调用"。留空表示使用内置默认表，填了会覆盖同名插件的默认项。'),
+}) : undefined;
 
 function log(message) {
   try {
@@ -41,6 +56,30 @@ const DEFAULT_PLUGIN_TOOLS = {
 
 const render = (v) => [{ type: 'text', text: typeof v?.text === 'string' ? v.text : JSON.stringify(v) }];
 const output = { schema: { type: 'object', additionalProperties: true }, render: (_a, v) => render(v) };
+
+/**
+ * 2026-11-21（阶段0-P0-2）：判定"这次调用是不是用户在 GUI 上亲手点的"。
+ *
+ * 为什么不能猜"最近有没有真人消息"（审计 A1 的坑）：那只说明"用户说过话"，
+ * 不说明"用户点了这个卸载"——agent 完全可以趁用户刚发过言时自己调。
+ *
+ * 所以只认**宿主注入**的可信标记，不认工具参数：
+ *   · exec.userDriven === true（宿主为 GUI 通道打的标）
+ *   · exec.surface / exec.origin === 'user-gui'
+ * 一个都拿不到 ⇒ 按"非用户"处理（fail-closed），核心包就卸不掉。
+ * 用户在设置页卸核心包走的是官方 plugin_manager，不经过本工具，因此不受影响。
+ */
+function isUserDriven(exec) {
+  try {
+    if (!exec || typeof exec !== 'object') return false;
+    if (exec.userDriven === true) return true;
+    if (exec.surface === 'user-gui') return true;
+    if (exec.origin === 'user-gui') return true;
+    return false;
+  } catch {
+    return false;
+  }
+}
 
 export function apply(ctx, config = {}) {
   const pluginTools = { ...DEFAULT_PLUGIN_TOOLS, ...(config.pluginTools || {}) };
@@ -108,8 +147,18 @@ export function apply(ctx, config = {}) {
       required: ['id'],
     },
     output,
-    async execute(args) {
-      const r = await core.unload(args.id, { force: args.force === true, userConfirmed: args.userConfirmed === true });
+    async execute(args, exec) {
+      // 可信来源只看执行上下文，不看 args（args 是 agent 自己写的，不能自证）
+      const trustedFromUser = isUserDriven(exec);
+      const r = await core.unload(args.id, {
+        force: args.force === true,
+        userConfirmed: args.userConfirmed === true,
+        trustedFromUser,
+      });
+      if (!r.ok && r.reason === 'core' && (args.force === true || args.userConfirmed === true)) {
+        // 审计：agent 试图自证卸核心包，被拒
+        log(`AUDIT plugin_unload 拒绝 ${args.id}：agent 自报 force=${args.force === true} userConfirmed=${args.userConfirmed === true}，trustedFromUser=${trustedFromUser}`);
+      }
       log(`plugin_unload ${args.id} -> ${r.reason}: ${r.text}`);
       return { ok: r.ok, reason: r.reason, text: r.text };
     },

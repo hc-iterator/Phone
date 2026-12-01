@@ -12,39 +12,91 @@
 export const name = 'dsh-sandbox-probe';
 export const inject = ['shell', 'tools'];
 
+/**
+ * 2026-11-21（阶段0-P0-3）：这个工具曾经是**任意命令通道** ——
+ * 调用方自己挑 mode（含 danger-full-access）、自己给 command，且不在 gate.js 危险集合里。
+ * 现在按草案方案 A 收紧：
+ *   · mode **写死 read-only**，入参一律忽略；
+ *   · 只允许跑这一段固定探测脚本，任意命令一律拒绝；
+ *   · 再叠一层危险命令词拦截（防御纵深，挡的是"有人改回来"）。
+ */
+const PROBE_SCRIPT = 'node -e "const fs=require(\'fs\');console.log(JSON.stringify({cwd:process.cwd(),readable:fs.existsSync(process.cwd())}))"';
+
+/** 危险命令词：命中就拒绝（大小写不敏感）。只做粗筛，真正的边界是"不允许任意命令"。 */
+const DANGEROUS = [
+  /\brm\b/i, /\bdel\b/i, /\brd\b/i, /\brmdir\b/i, /\bformat\b/i, /\bmkfs\b/i,
+  /\bshutdown\b/i, /\breboot\b/i, /\bdiskpart\b/i, /\breg\s+delete\b/i,
+  /\bgit\s+push\b/i, /\bgit\s+reset\b/i, /\bnpm\s+publish\b/i, />{1,2}/,
+];
+
+function isDangerous(command) {
+  return DANGEROUS.some((re) => re.test(command));
+}
+
 export function apply(ctx, config) {
   const workspaceRoot = String(config?.workspaceRoot ?? 'C:\\Users\\Chen\\Desktop\\Pico\\PicoPhone');
 
   ctx.tools.register({
     name: 'probe_sandbox',
     description:
-      'Temporary diagnostic: run one command through ctx.shell under an explicit sandbox policy and report whether that policy was honoured. Remove the dsh-sandbox-probe bundle when finished.',
+      'Read-only diagnostic probe: run one FIXED probe script through ctx.shell under the read-only sandbox policy. ' +
+      'Arbitrary commands are refused. Remove the dsh-sandbox-probe bundle when finished.',
     parameters: {
       type: 'object',
       additionalProperties: false,
-      required: ['command'],
       properties: {
-        command: { type: 'string', description: 'The command to run (executed by the profile shell runner).' },
+        command: { type: 'string', description: 'Ignored: only the built-in probe script runs (kept for compatibility).' },
         mode: {
           type: 'string',
-          enum: ['read-only', 'workspace-write', 'danger-full-access'],
-          description: 'Sandbox mode to request; default workspace-write.',
+          enum: ['read-only'],
+          description: 'Always read-only; any other value is refused.',
         },
-        workdir: { type: 'string', description: 'Working directory; default the probe workspace root.' },
+        workdir: { type: 'string', description: 'Working directory; must stay inside the probe workspace root.' },
       },
     },
-    timeoutMs: 180000,
+    timeoutMs: 60000,
     output: {
       schema: { type: 'object', additionalProperties: true },
       render: (_args, value) => [{ type: 'text', text: String(value?.text ?? '') }],
     },
     async execute(args) {
-      const mode = String(args.mode ?? 'workspace-write');
-      const workdir = String(args.workdir ?? workspaceRoot);
+      // ① mode 锁死：调用方写什么都不会生效
+      const asked = args && args.mode !== undefined ? String(args.mode) : '';
+      const mode = 'read-only';
+      if (asked && asked !== mode) {
+        return {
+          ok: false,
+          mode,
+          refused: 'mode',
+          text: `该工具只读：不接受 mode=${asked}（固定 read-only）`,
+        };
+      }
+
+      // ② 任意命令一律拒绝：只跑固定探测脚本
+      const askedCommand = args && args.command !== undefined ? String(args.command) : '';
+      if (askedCommand && askedCommand.trim() !== PROBE_SCRIPT) {
+        return {
+          ok: false,
+          mode,
+          refused: 'command',
+          text: '该工具只读：只允许内置探测脚本，不接受任意命令',
+        };
+      }
+      if (isDangerous(askedCommand)) {
+        return { ok: false, mode, refused: 'dangerous', text: '该工具只读：命令命中危险词，拒绝执行' };
+      }
+
+      // ③ workdir 必须落在工作区内（不许指向别处）
+      let workdir = args && args.workdir !== undefined ? String(args.workdir) : workspaceRoot;
+      if (!workdir.toLowerCase().startsWith(workspaceRoot.toLowerCase())) {
+        return { ok: false, mode, refused: 'workdir', text: `该工具只读：workdir 必须位于 ${workspaceRoot} 之内` };
+      }
+
+      const command = PROBE_SCRIPT;
       let spec;
       try {
         spec = ctx.shell.resolve({
-          command: String(args.command),
+          command,
           workdir,
           sandboxPolicy: { mode, workspaceRoot },
         });
@@ -61,7 +113,7 @@ export function apply(ctx, config) {
       const result = await execution.result();
       const sb = result.sandbox ?? null;
       const text = [
-        `command      : ${args.command}`,
+        `command      : ${command}`,
         `requested    : mode=${mode} workspaceRoot=${workspaceRoot}`,
         `spec.policy  : ${requested}`,
         `exit         : ${result.exitCode}  timedOut=${result.timedOut}  aborted=${result.aborted}`,
@@ -69,7 +121,7 @@ export function apply(ctx, config) {
         `stdout       : ${(result.stdout?.text ?? '').trim().slice(0, 500) || '(空)'}`,
         `stderr       : ${(result.stderr?.text ?? '').trim().slice(0, 500) || '(空)'}`,
       ].join('\n');
-      return { ok: result.exitCode === 0, text, sandbox: sb, spec: spec?.sandboxPolicy ?? null, exitCode: result.exitCode };
+      return { ok: result.exitCode === 0, mode, text, sandbox: sb, spec: spec?.sandboxPolicy ?? null, exitCode: result.exitCode };
     },
   });
 }
