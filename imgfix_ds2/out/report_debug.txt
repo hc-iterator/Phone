@@ -1,0 +1,29 @@
+[desk_note_01] detect=PAPER score=2.42 lines=9 rot=0 out=789x1019
+    corners TL(-192.7,247.6) TR(606.0,351.6) BR(1072.0,1088.0) BL(327.2,1291.3)
+    ms: load=30.1 gray=9.0 sharpen=139.2 edge=1109.6 lines=46.8 warp=54.9 orient=4.3 resharpen=100.6 save=94.6 total=1589.1 algo=1494.5
+[desk_note_02] detect=PAPER(frame=true) score=1.97 lines=1 rot=0 out=809x1439
+    corners TL(0.0,0.0) TR(809.0,0.0) BR(809.0,1439.0) BL(0.0,1439.0)
+    ms: load=13.8 gray=5.6 sharpen=99.1 edge=599.4 lines=3.0 warp=79.1 orient=1.8 resharpen=136.9 save=95.5 total=1034.1 algo=938.6
+[desk_note_03] detect=PAPER(frame=true) score=2.27 lines=6 rot=0 out=1079x1919
+    corners TL(0.0,0.0) TR(1079.0,0.0) BR(1079.0,1919.0) BL(0.0,1919.0)
+    ms: load=26.4 gray=12.9 sharpen=169.3 edge=1319.2 lines=12.6 warp=134.9 orient=5.6 resharpen=265.9 save=170.7 total=2117.4 algo=1946.8
+[desk_note_04] detect=PAPER(frame=true) score=1.68 lines=5 rot=0 out=1079x1919
+    corners TL(0.0,0.0) TR(1079.0,0.0) BR(1079.0,1919.0) BL(0.0,1919.0)
+    ms: load=29.7 gray=11.1 sharpen=156.6 edge=1357.3 lines=26.2 warp=136.1 orient=6.1 resharpen=254.2 save=166.4 total=2143.6 algo=1977.2
+[page01] detect=PAPER(frame=true) score=2.31 lines=4 rot=90 out=1279x1710
+    corners TL(0.0,0.0) TR(1710.0,0.0) BR(1710.0,1279.0) BL(0.0,1279.0)
+    ms: load=29.8 gray=12.2 sharpen=171.0 edge=1308.7 lines=11.1 warp=173.3 orient=63.3 resharpen=309.8 save=162.9 total=2242.0 algo=2079.1
+[page08] detect=PAPER(frame=true) score=1.95 lines=5 rot=90 out=1279x1710
+    corners TL(0.0,0.0) TR(1710.0,0.0) BR(1710.0,1279.0) BL(0.0,1279.0)
+    ms: load=24.6 gray=11.2 sharpen=152.5 edge=1312.1 lines=11.3 warp=142.1 orient=53.5 resharpen=282.1 save=188.3 total=2177.6 algo=1989.3
+[page12] detect=PAPER(frame=true) score=2.42 lines=6 rot=90 out=1279x1710
+    corners TL(0.0,0.0) TR(1710.0,0.0) BR(1710.0,1279.0) BL(0.0,1279.0)
+    ms: load=22.0 gray=11.8 sharpen=156.9 edge=1261.9 lines=19.6 warp=142.3 orient=56.0 resharpen=271.5 save=139.3 total=2081.3 algo=1942.0
+[page16] detect=PAPER(frame=true) score=1.71 lines=8 rot=90 out=1279x1710
+    corners TL(0.0,0.0) TR(1710.0,0.0) BR(1710.0,1279.0) BL(0.0,1279.0)
+    ms: load=19.3 gray=12.1 sharpen=146.5 edge=1218.7 lines=27.4 warp=142.5 orient=51.8 resharpen=248.9 save=147.4 total=2014.7 algo=1867.3
+[page18] detect=PAPER(frame=true) score=2.64 lines=7 rot=90 out=1279x1710
+    corners TL(0.0,0.0) TR(1710.0,0.0) BR(1710.0,1279.0) BL(0.0,1279.0)
+    ms: load=21.7 gray=11.7 sharpen=154.4 edge=1234.6 lines=26.4 warp=137.2 orient=52.7 resharpen=272.5 save=164.2 total=2075.3 algo=1911.1
+
+SUMMARY: 9 images, paper-quad=1, frame-only=8, worst algo 2079.1 ms (excl. save)

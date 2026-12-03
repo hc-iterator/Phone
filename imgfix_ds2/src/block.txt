@@ -1,0 +1,163 @@
+    // ② sobel + nms + double threshold (on the auto-sharpened gray image)
+    std::vector<int16_t> gx, gy;
+    std::vector<uint8_t> nmsv;
+    EdgeParams ep;
+    DetectEdges(gray, gx, gy, nmsv, ep);
+
+    // The sheet is the largest bright blob; keeping only edges on its silhouette
+    // stops handwriting / white print on the desk mat from dominating the fits.
+    std::vector<uint8_t> paper, band;
+    const int paperThr = OtsuThreshold(gray);
+    const bool haveMask = MakePaperMask(gray, paperThr, paper, band);
+
+    std::vector<EdgePt> pts;
+    CollectPoints(gx, gy, nmsv, gray.w, gray.h, ep.low, haveMask ? &band : nullptr, pts);
+    t.edge = NowMs() - a; a = NowMs();
+
+    // ③ direction grouped RANSAC lines -> quad
+    std::vector<EdgePt> vPts, hPts;
+    vPts.reserve(pts.size()); hPts.reserve(pts.size());
+    for (auto& p : pts) {
+        if (IAbs(p.gx) > IAbs(p.gy)) vPts.push_back(p); else hPts.push_back(p);
+    }
+    std::mt19937 rng(20251114u);
+    std::vector<Line> vLines, hLines;
+    const double minSpanV = gray.h * 0.30, minSpanH = gray.w * 0.30;
+    RansacLines(vPts, true, 5, minSpanV, vLines, rng);
+    RansacLines(hPts, false, 5, minSpanH, hLines, rng);
+    di.linesFound = (int)vLines.size() + (int)hLines.size();
+
+    // frame sides are candidates too: a sheet that runs out of the picture has no
+    // visible border line on that side, the photo frame is the only evidence there
+    Line borders[4];
+    borders[0] = { 0, -0.5, 0, (double)gray.h, true, true };
+    borders[1] = { 0, (double)gray.w - 0.5, 0, (double)gray.h, true, true };
+    borders[2] = { 0, -0.5, 0, (double)gray.w, false, true };
+    borders[3] = { 0, (double)gray.h - 0.5, 0, (double)gray.w, false, true };
+    vLines.push_back(borders[0]); vLines.push_back(borders[1]);
+    hLines.push_back(borders[2]); hLines.push_back(borders[3]);
+
+    auto paperAt = [&](double x, double y) -> int {
+        if (x < 1 || y < 1 || x >= gray.w - 1 || y >= gray.h - 1) return -1;
+        if (!haveMask) return (gray.At((int)(x + 0.5), (int)(y + 0.5)) > paperThr) ? 1 : 0;
+        return paper[(size_t)(int)(y + 0.5) * gray.w + (int)(x + 0.5)] ? 1 : 0;
+    };
+    auto sideSup = [&](const Line& L, bool isV, double from, double to) -> double {
+        if (from > to) std::swap(from, to);
+        int hit = 0, tot = 0;
+        for (int k = 0; k <= 20; k++) {
+            double tt = from + (to - from) * k / 20.0;
+            double x, y;
+            if (isV) { y = tt; x = L.a * y + L.b; } else { x = tt; y = L.a * x + L.b; }
+            if (L.border) {
+                if (isV) x = (L.b < 0) ? 1.5 : gray.w - 2.5;
+                else     y = (L.b < 0) ? 1.5 : gray.h - 2.5;
+            }
+            if (x < 1 || y < 1 || x >= gray.w - 1 || y >= gray.h - 1) continue;
+            tot++;
+            if (L.border) {
+                if (paperAt(x, y) == 1) hit++;
+            } else {
+                int cx = (int)(x + 0.5), cy = (int)(y + 0.5), best = 0;
+                for (int dy = -2; dy <= 2; dy++) for (int dx = -2; dx <= 2; dx++) {
+                    int px = cx + dx, py = cy + dy;
+                    if (px < 0 || py < 0 || px >= gray.w || py >= gray.h) continue;
+                    best = std::max(best, (int)nmsv[(size_t)py * gray.w + px]);
+                }
+                if (best >= ep.low) hit++;
+            }
+        }
+        return tot ? (double)hit / tot : 0.0;
+    };
+
+    Quad bestQuad; double bestScore = -1e9; bool have = false;
+    const double imgArea = (double)gray.w * gray.h;
+    for (size_t i = 0; i < vLines.size(); i++) {
+        for (size_t j = i + 1; j < vLines.size(); j++) {
+            // keep the two vertical lines ordered left -> right
+            double xAtH0 = 0, yDummy = 0;
+            (void)xAtH0; (void)yDummy;
+            for (size_t p = 0; p < hLines.size(); p++) {
+                for (size_t q = p + 1; q < hLines.size(); q++) {
+                    double x0, y0, x1, y1, x2, y2, x3, y3;
+                    if (!IntersectVH(vLines[i], hLines[p], x0, y0)) continue;
+                    if (!IntersectVH(vLines[j], hLines[p], x1, y1)) continue;
+                    if (!IntersectVH(vLines[j], hLines[q], x2, y2)) continue;
+                    if (!IntersectVH(vLines[i], hLines[q], x3, y3)) continue;
+                    Quad qd;
+                    qd.p[0] = { x0, y0 }; qd.p[1] = { x1, y1 };
+                    qd.p[2] = { x2, y2 }; qd.p[3] = { x3, y3 };
+
+                    double area = fabs(PolygonArea2(qd.p, 4));
+                    if (area < imgArea * 0.06 || area > imgArea * 1.8) continue;
+                    bool sane = true;
+                    for (int k = 0; k < 4; k++) {
+                        if (qd.p[k].x < -gray.w * 0.7 || qd.p[k].x > gray.w * 1.7) sane = false;
+                        if (qd.p[k].y < -gray.h * 0.7 || qd.p[k].y > gray.h * 1.7) sane = false;
+                    }
+                    if (!sane) continue;
+                    // convex + not a sliver
+                    bool convex = true;
+                    int sign = 0;
+                    for (int k = 0; k < 4 && convex; k++) {
+                        const PointD2& A = qd.p[k];
+                        const PointD2& B = qd.p[(k + 1) % 4];
+                        const PointD2& C = qd.p[(k + 2) % 4];
+                        double cr = (B.x - A.x) * (C.y - B.y) - (B.y - A.y) * (C.x - B.x);
+                        int s = cr > 0 ? 1 : -1;
+                        if (sign == 0) sign = s; else if (s != sign) convex = false;
+                    }
+                    if (!convex) continue;
+                    double len[4], minLen = 1e9, maxLen = 0;
+                    for (int k = 0; k < 4; k++)
+                        len[k] = hypot(qd.p[(k + 1) % 4].x - qd.p[k].x, qd.p[(k + 1) % 4].y - qd.p[k].y);
+                    for (int k = 0; k < 4; k++) { minLen = std::min(minLen, len[k]); maxLen = std::max(maxLen, len[k]); }
+                    if (maxLen < 200 || minLen < maxLen * 0.30) continue;
+
+                    // how much of the quad is paper, and how much paper sits outside it
+                    int inPaper = 0, inTot = 0;
+                    for (int vv = 1; vv <= 4; vv++) for (int uu = 1; uu <= 4; uu++) {
+                        double u = uu / 5.0, v = vv / 5.0;
+                        double xt = (1 - u) * qd.p[0].x + u * qd.p[1].x;
+                        double yt = (1 - u) * qd.p[0].y + u * qd.p[1].y;
+                        double xb = (1 - u) * qd.p[3].x + u * qd.p[2].x;
+                        double yb = (1 - u) * qd.p[3].y + u * qd.p[2].y;
+                        int pp = paperAt((1 - v) * xt + v * xb, (1 - v) * yt + v * yb);
+                        if (pp >= 0) { inTot++; inPaper += pp; }
+                    }
+                    double inFrac = inTot ? (double)inPaper / inTot : 0;
+
+                    int outPaper = 0, outTot = 0;
+                    for (int k = 0; k < 4; k++) {
+                        const PointD2& A = qd.p[k];
+                        const PointD2& B = qd.p[(k + 1) % 4];
+                        double ex = B.x - A.x, ey = B.y - A.y;
+                        double ln = hypot(ex, ey);
+                        if (ln < 1) continue;
+                        double nx = -ey / ln, ny = ex / ln;
+                        double cxq = 0, cyq = 0;
+                        for (int t = 0; t < 4; t++) { cxq += qd.p[t].x; cyq += qd.p[t].y; }
+                        cxq /= 4; cyq /= 4;
+                        if ((A.x + nx - cxq) * (A.x + nx - cxq) + (A.y + ny - cyq) * (A.y + ny - cyq) <
+                            (A.x - nx - cxq) * (A.x - nx - cxq) + (A.y - ny - cyq) * (A.y - ny - cyq)) { nx = -nx; ny = -ny; }
+                        for (int s = 1; s < 10; s++) {
+                            double tt = s / 10.0;
+                            int pp = paperAt(A.x + ex * tt + nx * 9, A.y + ey * tt + ny * 9);
+                            if (pp >= 0) { outTot++; outPaper += pp; }
+                        }
+                    }
+                    double outFrac = outTot ? (double)outPaper / outTot : 0;
+
+                    double s0 = sideSup(hLines[p], false, qd.p[0].x, qd.p[1].x);
+                    double s1 = sideSup(vLines[j], true, qd.p[1].y, qd.p[2].y);
+                    double s2 = sideSup(hLines[q], false, qd.p[3].x, qd.p[2].x);
+                    double s3 = sideSup(vLines[i], true, qd.p[0].y, qd.p[3].y);
+                    double support = (s0 + s1 + s2 + s3) / 4.0;
+
+                    double areaNorm = std::min(area / imgArea, 1.0);
+                    double score = 1.6 * support + 0.9 * inFrac - 0.8 * outFrac + 0.35 * areaNorm;
+                    if (!have || score > bestScore) { bestScore = score; bestQuad = qd; have = true; }
+                }
+            }
+        }
+    }

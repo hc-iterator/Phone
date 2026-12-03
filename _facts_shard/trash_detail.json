@@ -1,0 +1,111 @@
+{
+ "emptyTotal": 724,
+ "withParent": 0,
+ "noParent": 724,
+ "perCwd": {
+  "C:\\Users\\Chen\\Desktop\\Pico\\PicoPhone": 718,
+  "C:\\固态盘秘钥\\.dsh\\dsh_orb": 3,
+  "C:\\Users\\Chen\\Documents\\deepseek-harness\\default-workspace": 1,
+  "H:\\.dsh\\dsh_orb": 2
+ },
+ "topClusters": [
+  [
+   "2026-10-30T20:42",
+   11
+  ],
+  [
+   "2026-11-07T18:46",
+   5
+  ],
+  [
+   "2026-11-07T18:24",
+   5
+  ],
+  [
+   "2026-10-31T14:12",
+   4
+  ],
+  [
+   "2026-10-22T19:24",
+   4
+  ],
+  [
+   "2026-10-23T18:19",
+   4
+  ],
+  [
+   "2026-10-21T22:26",
+   4
+  ],
+  [
+   "2026-10-23T22:13",
+   3
+  ],
+  [
+   "2026-10-24T21:43",
+   3
+  ],
+  [
+   "2026-11-01T16:39",
+   3
+  ],
+  [
+   "2026-11-01T18:02",
+   3
+  ],
+  [
+   "2026-10-25T14:57",
+   3
+  ]
+ ],
+ "sampleNoParent": [
+  {
+   "at": 1793517456557,
+   "id": "session-000ce944-617d-4c3c-a32e-978191fb671a",
+   "parent": null,
+   "cwd": "C:\\Users\\Chen\\Desktop\\Pico\\PicoPhone",
+   "n": 5,
+   "types": "session,permission/preset,sandbox/mode,approval/policy,subagent/model-selection-policy"
+  },
+  {
+   "at": 1792591257855,
+   "id": "session-0064f979-9196-4b1b-a29f-67f7fe2f5175",
+   "parent": null,
+   "cwd": "C:\\Users\\Chen\\Desktop\\Pico\\PicoPhone",
+   "n": 5,
+   "types": "session,permission/preset,sandbox/mode,approval/policy,subagent/model-selection-policy"
+  },
+  {
+   "at": 1792764782975,
+   "id": "session-00722924-3d9b-4998-ab45-11930913b4eb",
+   "parent": null,
+   "cwd": "C:\\Users\\Chen\\Desktop\\Pico\\PicoPhone",
+   "n": 5,
+   "types": "session,permission/preset,sandbox/mode,approval/policy,subagent/model-selection-policy"
+  },
+  {
+   "at": 1793364139295,
+   "id": "session-00fff582-b7a5-473d-a1d8-4b8c352c9e26",
+   "parent": null,
+   "cwd": "C:\\Users\\Chen\\Desktop\\Pico\\PicoPhone",
+   "n": 5,
+   "types": "session,permission/preset,sandbox/mode,approval/policy,subagent/model-selection-policy"
+  },
+  {
+   "at": 1793524953088,
+   "id": "session-01c61c57-ee67-4656-9da9-39bd81310d24",
+   "parent": null,
+   "cwd": "C:\\Users\\Chen\\Desktop\\Pico\\PicoPhone",
+   "n": 5,
+   "types": "session,permission/preset,sandbox/mode,approval/policy,subagent/model-selection-policy"
+  },
+  {
+   "at": 1793520656038,
+   "id": "session-01d9683a-8637-4778-a45a-542b1bd2f407",
+   "parent": null,
+   "cwd": "C:\\Users\\Chen\\Desktop\\Pico\\PicoPhone",
+   "n": 5,
+   "types": "session,permission/preset,sandbox/mode,approval/policy,subagent/model-selection-policy"
+  }
+ ]
+}

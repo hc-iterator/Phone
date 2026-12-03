@@ -1,0 +1,71 @@
+## GROUP 1  total_lines=1368 files=5
+陷阱.md	884
+需求.md	199
+sandbox-redteam-报告.md	141
+screen-probe-2026-10-14.md	82
+实验\SM复合机制.md	62
+## GROUP 2  total_lines=1370 files=6
+陷阱-归档.md	807
+模型选择.md	337
+图形化能力-2026-11-01.md	101
+图形化-用法速查.md	73
+PIO-拼接与wrap-2026-10-31.md	33
+bug测试-A-截图映射.md	19
+## GROUP 3  total_lines=1377 files=6
+历史.md	686
+资源表.md	348
+debugprobe构建与后门.md	150
+总体架构.md	94
+重要-入门必读.md	70
+手稿\2026-10-22\README.md	29
+## GROUP 4  total_lines=1358 files=6
+repo-rea-review-20261013.md	564
+文档与代码规范.md	350
+bug测试-G-检索与计时.md	158
+HSTX-PIO-relay-2026-10-12.md	149
+电源与外壳评审-2026-10-31.md	88
+手稿\2026-10-30\手稿转录.md	49
+## GROUP 5  total_lines=1367 files=6
+硬件设计.md	529
+DVI攻坚流水-阶段2.md	378
+github-read-channel.md	174
+开工前自检.md	145
+实验\PIO_wrap.md	80
+bug测试-B-放大镜.md	61
+## GROUP 6  total_lines=1368 files=6
+台架接口.md	505
+DVI攻坚流水-阶段3.md	382
+导引.md	199
+系统提示词-现行全文与来源.md	132
+硬件\电源与显示方案.md	90
+项目治理-会话能力矩阵.md	60
+## GROUP 7  total_lines=1365 files=6
+当前状态-归档.md	470
+DVI攻坚流水-阶段1.md	407
+手稿\2026-10-21\手稿转录.md	246
+ClawsGO-协议-11.3.md	110
+DVI线路图.md	75
+文档使用指南.md	57
+## GROUP 8  total_lines=1367 files=6
+当前状态.md	469
+ClawsTerm-视觉通道.md	410
+显示子系统.md	228
+文档化迁移报告.md	114
+安全审计-gui-2026-11-05.md	84
+ClawsTerm-桥接插件设计.md	62
+## GROUP 9  total_lines=1367 files=7
+应用ABI.md	460
+实测数据.md	411
+工作守则.md	252
+成本与功耗-2026-10-31.md	109
+手稿\2026-10-23\手稿转录.md	77
+ClawsTerm-安卓端.md	45
+手稿\README.md	13
+## GROUP 10  total_lines=1367 files=6
+picophone-工具逻辑清单.md	453
+DVI攻坚流水-阶段4.md	427
+DVI攻坚流水.md	220
+bug测试-F-账户用量.md	114
+手稿\总览.md	93
+易误听术语表.md	60
+

@@ -1,0 +1,8 @@
+No accessible RP-series devices in BOOTSEL mode were found.
+
+but:
+
+RP2350 device at bus 1, address 15 appears to have a USB serial connection, so consider -f (or -F)
+    to force reboot in order to run the command.
+RP2040 device at bus 1, address 13 appears to have a USB serial connection, so consider -f (or -F)
+    to force reboot in order to run the command.

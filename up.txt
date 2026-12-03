@@ -1,0 +1,7 @@
+--------------------------0zLfDtccCH2fm3uScz6w4E
+Content-Disposition: form-data; name="file"; filename="up.txt"
+Content-Type: text/plain
+
+hello upload test
+
+--------------------------0zLfDtccCH2fm3uScz6w4E--

@@ -1,0 +1,3 @@
+lines=1
+{"type":"session","version":4,"id":"004cc0d7-faa2-4a3c-9aa0-d35fb01b779d","createdAt":1791097475178,"cwd":"C:\\Users\\Chen\\Desktop\\Pico\\PicoPhone","parentSession":"session-c785fd2c-c8e1-4de1-aca0-e
+undefined

@@ -59,7 +59,7 @@ function pageTag(file, lines) {
   // 版面：找文件里最近的 “## 甲/乙/丙 …” 标题
   let page = path.basename(file, '.md');
   for (let i = lines.length - 1; i >= 0; i--) {
-    const h = /^##\s*([甲乙丙丁戊己庚辛壬癸])/.exec(lines[i]);
+    const h = /^##\s*(P\d+|[甲乙丙丁戊己庚辛壬癸])/.exec(lines[i]);
     if (h) { page = h[1]; break; }
   }
   return { date, page };
@@ -85,7 +85,7 @@ for (const file of listTranscripts(MS_DIR)) {
   let page = null;
   for (let i = 0; i < raw.length; i++) {
     const line = raw[i];
-    const h = /^##\s*([甲乙丙丁戊己庚辛壬癸])\s*[·、.]?\s*(.*)$/.exec(line);
+    const h = /^##\s*(P\d+|[甲乙丙丁戊己庚辛壬癸])\s*[·、.]?\s*(.*)$/.exec(line);
     if (h) { page = h[1]; continue; }
 
     const text = clean(line);

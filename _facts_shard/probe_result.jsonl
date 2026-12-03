@@ -1,0 +1,26 @@
+{"provider":"our-free-model-region","model":"beam-free","state":"region-blocked","latencyMs":375,"ttftMs":null,"detail":"This model is not available in your country"}
+{"provider":"our-free-model","model":"deepseek-v4.1-flash-free","state":"throttled","latencyMs":313,"ttftMs":null,"detail":"Free usage limit reached. Free models work in OpenCode (https://opencode.ai); subscribe to OpenCode Go to keep going: https://opencode.ai/go"}
+{"provider":"our-free-model","model":"flint-40b-free","state":"throttled","latencyMs":447,"ttftMs":null,"detail":"Free usage limit reached. Free models work in OpenCode (https://opencode.ai); subscribe to OpenCode Go to keep going: https://opencode.ai/go"}
+{"provider":"our-free-model","model":"glm-5.3-flash-free","state":"throttled","latencyMs":401,"ttftMs":null,"detail":"Free usage limit reached. Free models work in OpenCode (https://opencode.ai); subscribe to OpenCode Go to keep going: https://opencode.ai/go"}
+{"provider":"our-free-model","model":"iceman-free","state":"throttled","latencyMs":1190,"ttftMs":null,"detail":"Free usage limit reached. Free models work in OpenCode (https://opencode.ai); subscribe to OpenCode Go to keep going: https://opencode.ai/go"}
+{"provider":"our-free-model","model":"inkling-2-small-free","state":"throttled","latencyMs":345,"ttftMs":null,"detail":"Free usage limit reached. Free models work in OpenCode (https://opencode.ai); subscribe to OpenCode Go to keep going: https://opencode.ai/go"}
+{"provider":"our-free-model","model":"mimo-v2.6-flash-free","state":"throttled","latencyMs":319,"ttftMs":null,"detail":"Free usage limit reached. Free models work in OpenCode (https://opencode.ai); subscribe to OpenCode Go to keep going: https://opencode.ai/go"}
+{"provider":"our-free-model","model":"nemotron-3.5-lightning-free","state":"throttled","latencyMs":353,"ttftMs":null,"detail":"Free usage limit reached. Free models work in OpenCode (https://opencode.ai); subscribe to OpenCode Go to keep going: https://opencode.ai/go"}
+{"provider":"our-free-model","model":"nemotron-3.5-super-vl-free","state":"throttled","latencyMs":364,"ttftMs":null,"detail":"Free usage limit reached. Free models work in OpenCode (https://opencode.ai); subscribe to OpenCode Go to keep going: https://opencode.ai/go"}
+{"provider":"our-free-model","model":"cohere/north-mini-code:free","state":"unavailable","latencyMs":330,"ttftMs":null,"detail":"Upstream request failed: Model is unavailable."}
+{"provider":"our-free-model","model":"deepseek-ai/deepseek-v4.1-flash","state":"unavailable","latencyMs":329,"ttftMs":null,"detail":"Upstream request failed: Model is unavailable."}
+{"provider":"our-free-model","model":"dots-studio/dots-3-note-preview:free","state":"unavailable","latencyMs":3158,"ttftMs":null,"detail":"Upstream request failed: Model is unavailable."}
+{"provider":"our-free-model","model":"kilo-auto/free","state":"unavailable","latencyMs":361,"ttftMs":null,"detail":"Upstream request failed: Model is unavailable."}
+{"provider":"our-free-model","model":"liquid/lfm-2.5-2.6b:free","state":"unavailable","latencyMs":265,"ttftMs":null,"detail":"Upstream request failed: Model is unavailable."}
+{"provider":"our-free-model","model":"moonshotai/kimi-k2.6","state":"unavailable","latencyMs":382,"ttftMs":null,"detail":"Upstream request failed: Model is unavailable."}
+{"provider":"our-free-model","model":"moonshotai/kimi-k3","state":"unavailable","latencyMs":399,"ttftMs":null,"detail":"Upstream request failed: Model is unavailable."}
+{"provider":"our-free-model","model":"nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free","state":"unavailable","latencyMs":395,"ttftMs":null,"detail":"Upstream request failed: Model is unavailable."}
+{"provider":"our-free-model","model":"nvidia/nemotron-3-ultra-550b-a55b:free","state":"unavailable","latencyMs":2897,"ttftMs":null,"detail":"Upstream request failed: Model is unavailable."}
+{"provider":"our-free-model","model":"nvidia/nemotron-3.5-super-vl:free","state":"unavailable","latencyMs":2829,"ttftMs":null,"detail":"Upstream request failed: Model is unavailable."}
+{"provider":"our-free-model","model":"openai/gpt-oss-20b","state":"unavailable","latencyMs":311,"ttftMs":null,"detail":"Upstream request failed: Model is unavailable."}
+{"provider":"our-free-model","model":"openrouter/free","state":"unavailable","latencyMs":1907,"ttftMs":null,"detail":"Upstream request failed: Model is unavailable."}
+{"provider":"our-free-model","model":"poolside/laguna-s-2.1:free","state":"unavailable","latencyMs":344,"ttftMs":null,"detail":"Upstream request failed: Model is unavailable."}
+{"provider":"our-free-model","model":"reflection/beam-free","state":"unavailable","latencyMs":451,"ttftMs":null,"detail":"Upstream request failed: Model is unavailable."}
+{"provider":"our-free-model","model":"stealth/glyph-cluster","state":"unavailable","latencyMs":400,"ttftMs":null,"detail":"Upstream request failed: Model is unavailable."}
+{"provider":"our-free-model","model":"z-ai/glm-5.3","state":"unavailable","latencyMs":1297,"ttftMs":null,"detail":"Upstream request failed: Model is unavailable."}
+{"provider":"our-free-model","model":"z-ai/glm-5.3-flash","state":"unavailable","latencyMs":393,"ttftMs":null,"detail":"Upstream request failed: Model is unavailable."}

@@ -1,0 +1,5 @@
+G6 台架接口.md,DVI攻坚流水-阶段3.md,导引.md,系统提示词-现行全文与来源.md,硬件\电源与显示方案.md,项目治理-会话能力矩阵.md
+G7 当前状态-归档.md,DVI攻坚流水-阶段1.md,手稿\2026-10-21\手稿转录.md,ClawsGO-协议-11.3.md,DVI线路图.md,文档使用指南.md
+G8 当前状态.md,ClawsTerm-视觉通道.md,显示子系统.md,文档化迁移报告.md,安全审计-gui-2026-11-05.md,ClawsTerm-桥接插件设计.md
+G9 应用ABI.md,实测数据.md,工作守则.md,成本与功耗-2026-10-31.md,手稿\2026-10-23\手稿转录.md,ClawsTerm-安卓端.md,手稿\README.md
+G10 picophone-工具逻辑清单.md,DVI攻坚流水-阶段4.md,DVI攻坚流水.md,bug测试-F-账户用量.md,手稿\总览.md,易误听术语表.md

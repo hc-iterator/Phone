@@ -1,0 +1,1 @@
+{"mode":"worker","origin":"https://ai.dtyg123.dpdns.org","path":"/v1","hasApiKey":false,"hasSigning":true}

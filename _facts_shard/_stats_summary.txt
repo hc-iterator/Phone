@@ -1,0 +1,21 @@
+
+model                                              calls failed ok_pct  ttft_ms  tok_s
+-----                                              ----- ------ ------  -------  -----
+dots-studio/dots-3-note-preview:free                  23      1  95.70  2911.00  69.70
+nvidia/nemotron-3-ultra-550b-a55b:free                21      0 100.00  2590.00  36.20
+nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free    21      0 100.00  1609.00 114.50
+nvidia/nemotron-3.5-super-vl:free                     16      0 100.00  3576.00 182.60
+openrouter/free                                       15      0 100.00  3717.00  96.30
+z-ai/glm-5.3                                           9      9   0.00        0      0
+kilo-auto/free                                         8      1  87.50 10391.00  65.00
+deepseek-ai/deepseek-v4.1-flash                        7      7   0.00        0      0
+z-ai/glm-5.3-flash                                     6      6   0.00        0      0
+moonshotai/kimi-k2.6                                   6      6   0.00        0      0
+moonshotai/kimi-k3                                     6      6   0.00        0      0
+stealth/glyph-cluster                                  3      0 100.00 11536.00  73.10
+deepseek-v4.1-flash-free                               2      2   0.00        0      0
+mimo-v2.6-flash-free                                   1      1   0.00        0      0
+nemotron-3.5-lightning-free                            1      1   0.00        0      0
+flint-40b-free                                         1      1   0.00        0      0
+
+

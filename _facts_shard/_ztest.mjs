@@ -1,0 +1,10 @@
+import { createZstdDecompress } from "node:zlib";
+import { readFileSync } from "node:fs";
+const p = "C:/固态盘秘钥/.dsh/sessions/--C-Users-Chen-Desktop-Pico-PicoPhone--/004cc0d7-faa2-4a3c-9aa0-d35fb01b779d/session.v4.jsonl.zstd";
+const buf = readFileSync(p);
+const d = createZstdDecompress();
+const chunks = [];
+d.on("data", c => chunks.push(c));
+d.on("end", () => { const t = Buffer.concat(chunks).toString("utf8"); const lines = t.split("\n").filter(x=>x.trim()); console.log("lines=" + lines.length); console.log(lines[0].slice(0,200)); console.log(lines[1]?.slice(0,200)); });
+d.on("error", e => console.log("ERR " + e.message));
+d.end(buf);

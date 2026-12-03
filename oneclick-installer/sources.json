@@ -1,0 +1,209 @@
+{
+  "schema": 1,
+  "_comment": "版本都写在这里。fetch.ps1 只会读它，不会自己猜版本；'latest-lts' 表示按官方索引解析（目前只有 Node 用）。",
+  "components": [
+    {
+      "id": "vs-buildtools",
+      "title": "Visual Studio Build Tools 2022 (VC++ / Windows SDK)",
+      "kind": "vs-layout",
+      "version": "17",
+      "url": "https://aka.ms/vs/17/release/vs_BuildTools.exe",
+      "layoutAdd": [
+        "Microsoft.VisualStudio.Workload.VCTools",
+        "Microsoft.VisualStudio.Component.Windows11SDK.22621"
+      ],
+      "layoutLang": "zh-CN en-US",
+      "approxGB": 3.4
+    },
+    {
+      "id": "cmake",
+      "title": "CMake",
+      "kind": "file",
+      "version": "3.31.6",
+      "urlTemplate": "https://github.com/Kitware/CMake/releases/download/v{version}/cmake-{version}-windows-x86_64.msi",
+      "fileName": "cmake-{version}-windows-x86_64.msi",
+      "install": {
+        "type": "msi",
+        "args": [
+          "ADD_CMAKE_TO_PATH=System"
+        ]
+      },
+      "verify": {
+        "exe": "cmake",
+        "args": [
+          "--version"
+        ]
+      }
+    },
+    {
+      "id": "python",
+      "title": "Python 3",
+      "kind": "file",
+      "version": "3.12.9",
+      "urlTemplate": "https://www.python.org/ftp/python/{version}/python-{version}-amd64.exe",
+      "fileName": "python-{version}-amd64.exe",
+      "install": {
+        "type": "exe",
+        "args": [
+          "/quiet",
+          "InstallAllUsers=1",
+          "PrependPath=1",
+          "Include_test=0",
+          "Include_pip=1"
+        ]
+      },
+      "verify": {
+        "exe": "python",
+        "args": [
+          "--version"
+        ]
+      }
+    },
+    {
+      "id": "node",
+      "title": "Node.js LTS",
+      "kind": "node-msi",
+      "version": "latest-lts",
+      "indexUrl": "https://nodejs.org/dist/index.json",
+      "install": {
+        "type": "msi",
+        "args": []
+      },
+      "verify": {
+        "exe": "node",
+        "args": [
+          "-v"
+        ]
+      }
+    },
+    {
+      "id": "ninja",
+      "title": "Ninja",
+      "kind": "file",
+      "version": "1.12.1",
+      "urlTemplate": "https://github.com/ninja-build/ninja/releases/download/v{version}/ninja-win.zip",
+      "fileName": "ninja-{version}-win.zip",
+      "install": {
+        "type": "zip-to",
+        "target": "%ProgramFiles%\\ninja",
+        "pathEntry": "%ProgramFiles%\\ninja"
+      },
+      "verify": {
+        "exe": "ninja",
+        "args": [
+          "--version"
+        ]
+      }
+    },
+    {
+      "id": "dsh",
+      "title": "DeepSeek Harness（全局 CLI）",
+      "kind": "npm-prefix",
+      "package": "@deepseek-ai/dsh",
+      "version": "0.2.1-rc.2",
+      "install": {
+        "type": "zip-to",
+        "target": "%ProgramFiles%\\dsh",
+        "pathEntry": "%ProgramFiles%\\dsh"
+      },
+      "verify": {
+        "exe": "dsh",
+        "args": [
+          "--version"
+        ]
+      }
+    },
+    {
+      "id": "dsh-profile",
+      "title": "DSH web profile 种子（含 node_modules，离线可用）",
+      "kind": "profile-seed",
+      "profile": "web",
+      "install": {
+        "type": "zip-to",
+        "target": "%DSH_HOME%\\profiles"
+      },
+      "verify": {
+        "exe": "dsh",
+        "args": [
+          "--version"
+        ]
+      }
+    },
+    {
+      "id": "putty",
+      "title": "PuTTY（便携版，本机 0.82-cn1）",
+      "kind": "local-dir",
+      "version": "0.82-cn1",
+      "localPath": "C:\\putty-x64-0.82-cn1",
+      "install": {
+        "type": "zip-to",
+        "target": "%ProgramFiles%\\PicoPhone\\putty",
+        "pathEntry": "%ProgramFiles%\\PicoPhone\\putty"
+      },
+      "verify": {
+        "file": "%ProgramFiles%\\PicoPhone\\putty\\putty.exe"
+      }
+    },
+    {
+      "id": "zadig",
+      "title": "Zadig 2.9（本机 Downloads 那份，sha256 与官方一致）",
+      "kind": "local-file",
+      "version": "2.9",
+      "localPath": "%USERPROFILE%\\Downloads\\zadig-2.9.exe",
+      "install": {
+        "type": "copy-file",
+        "target": "%ProgramFiles%\\PicoPhone\\zadig"
+      },
+      "verify": {
+        "file": "%ProgramFiles%\\PicoPhone\\zadig\\zadig-2.9.exe"
+      }
+    },
+    {
+      "id": "pico-sdk",
+      "title": "Raspberry Pi Pico SDK（源码树）",
+      "kind": "local-dir",
+      "version": "local",
+      "localPath": "%USERPROFILE%\\.pico-sdk\\sdk",
+      "install": {
+        "type": "zip-to",
+        "target": "%ProgramFiles%\\PicoPhone\\pico-sdk",
+        "env": {
+          "PICO_SDK_PATH": "%ProgramFiles%\\PicoPhone\\pico-sdk"
+        }
+      },
+      "verify": {
+        "file": "%ProgramFiles%\\PicoPhone\\pico-sdk\\pico_sdk_init.cmake"
+      }
+    },
+    {
+      "id": "picotool",
+      "title": "picotool（Pico 固件工具）",
+      "kind": "local-dir",
+      "version": "2.1.1",
+      "localPath": "%USERPROFILE%\\.pico-sdk\\picotool\\2.1.1",
+      "install": {
+        "type": "zip-to",
+        "target": "%ProgramFiles%\\PicoPhone\\picotool",
+        "pathEntry": "%ProgramFiles%\\PicoPhone\\picotool\\picotool"
+      },
+      "verify": {
+        "file": "%ProgramFiles%\\PicoPhone\\picotool\\picotool\\picotool.exe"
+      }
+    },
+    {
+      "id": "openocd",
+      "title": "OpenOCD（调试/烧写）",
+      "kind": "local-dir",
+      "version": "0.12.0+dev",
+      "localPath": "%USERPROFILE%\\.pico-sdk\\openocd\\0.12.0+dev",
+      "install": {
+        "type": "zip-to",
+        "target": "%ProgramFiles%\\PicoPhone\\openocd",
+        "pathEntry": "%ProgramFiles%\\PicoPhone\\openocd"
+      },
+      "verify": {
+        "file": "%ProgramFiles%\\PicoPhone\\openocd\\openocd.exe"
+      }
+    }
+  ]
+}

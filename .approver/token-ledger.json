@@ -1,0 +1,160 @@
+{
+  "schemaVersion": 2,
+  "lastPrunedAt": "2026-11-11T21:14:03",
+  "days": {
+    "2026-11-04": [
+      {
+        "tokenHash": "324a6912b1730103",
+        "requestId": "b3a59bce-c0d2-4abd-9d2a-ae5eee1faf0c",
+        "usedAt": "2026-11-04 (earlier)"
+      },
+      {
+        "tokenHash": "151279c5683e34ab",
+        "requestId": "286249cc-191f-4f92-9c8b-568746ebdef2",
+        "usedAt": "2026-11-04 (earlier)"
+      },
+      {
+        "tokenHash": "30cec326cfd81748",
+        "requestId": "f897460f-50a9-44c4-9592-80a651fd0ef2",
+        "usedAt": "2026-11-04 (earlier, user-authorized reuse)"
+      },
+      {
+        "tokenHash": "231de8492ede7b05",
+        "requestId": "4ad20dbc-ad64-4dfa-a99f-290b1b623472",
+        "usedAt": "2026-11-04 (earlier)"
+      },
+      {
+        "tokenHash": "16dadb2f88b21884",
+        "requestId": "abaa67b9-deb7-425f-8086-35208e8948d9",
+        "usedAt": "2026-11-04 (earlier)"
+      },
+      {
+        "tokenHash": "199ab0d0dff3aef7",
+        "requestId": "c412951e-eb53-4992-8ac5-a0a86d8bf2c1",
+        "usedAt": "2026-11-04 (earlier)"
+      },
+      {
+        "tokenHash": "b4a9798ca750fe61",
+        "requestId": "c55dc78b-08aa-47b5-99bc-4bceac692400",
+        "usedAt": "2026-11-04 (earlier)"
+      },
+      {
+        "tokenHash": "eaef16d448103297",
+        "requestId": "056554b1-730f-4f9d-85d4-9285c84cdba7",
+        "usedAt": "2026-11-04 (earlier)"
+      }
+    ],
+    "2026-11-05": [
+      {
+        "tokenHash": "e2d659c842d47407",
+        "requestId": "67c3bc6c-ff50-4352-b149-d2b24dfa31b0",
+        "usedAt": "2026-11-05T20:50:00"
+      },
+      {
+        "tokenHash": "3631f087eeb768f7",
+        "requestId": "068c1d02-65f1-4d7c-985a-3996f748da2b",
+        "usedAt": "2026-11-05T21:00:01"
+      }
+    ],
+    "2026-11-06": [
+      {
+        "tokenHash": "df7e7746b8413ac3",
+        "requestId": "fa905df4-adee-46f9-b8ab-bf590e9e8074",
+        "usedAt": "2026-11-06T19:07:30"
+      },
+      {
+        "tokenHash": "9fdbc453d7301a9d",
+        "requestId": "2e060e4f-ae5e-432b-85ff-8ce107fb71ab",
+        "usedAt": "2026-11-06T19:20:16"
+      },
+      {
+        "tokenHash": null,
+        "requestId": "5c6797a6-201f-4d66-b6b9-10ba6319ec88",
+        "usedAt": "2026-11-06T19:27:23"
+      },
+      {
+        "tokenHash": null,
+        "requestId": "98476f70-2576-4ca5-b5a5-9d31e56ad6e2",
+        "usedAt": "2026-11-06T20:02:35"
+      },
+      {
+        "tokenHash": null,
+        "requestId": "e12b5591-e5c7-40ec-a4f6-511d57f88861",
+        "usedAt": "2026-11-06T21:05:55"
+      },
+      {
+        "tokenHash": null,
+        "requestId": "9ed2865e-140e-46a8-9852-db88554af016",
+        "usedAt": "2026-11-06T21:46:49"
+      },
+      {
+        "tokenHash": null,
+        "requestId": "e6e81382-0e36-4857-8832-b7b0068b1608",
+        "usedAt": "2026-11-06T21:46:49"
+      },
+      {
+        "tokenHash": null,
+        "requestId": "72598c51-a37b-43c9-b4c4-c65625fd6f0a",
+        "usedAt": "2026-11-06T21:54:05"
+      }
+    ],
+    "2026-11-07": [
+      {
+        "tokenHash": "174541bae8cffd47",
+        "requestId": "d11898e1-d71b-4fa0-a811-887c72ea1cd3",
+        "usedAt": "2026-11-07T18:44:07"
+      },
+      {
+        "tokenHash": "17258ee1ef06e6f9",
+        "requestId": "81549a27-2216-4d68-a279-285bb86d7cf1",
+        "usedAt": "2026-11-07T21:46:47"
+      }
+    ],
+    "2026-11-08": [
+      {
+        "tokenHash": null,
+        "requestId": "ead00950-0eae-4980-bd40-0a7c82fc4540",
+        "usedAt": "2026-11-08T10:43:24",
+        "note": "PM auto-approve (README governance)"
+      },
+      {
+        "tokenHash": null,
+        "requestId": "3b761d8e-6a31-4d18-af94-8e19d9e808da",
+        "usedAt": "2026-11-08T10:43:45",
+        "note": "PM auto-approve (README governance)"
+      },
+      {
+        "tokenHash": null,
+        "requestId": "370dbd3d-905e-4c93-93cb-8d1d1b521540",
+        "usedAt": "2026-11-08T13:1x",
+        "note": "PM auto-approve: timer wake fix, blank-reaper, auto-compact dryRun"
+      },
+      {
+        "tokenHash": null,
+        "requestId": "0fe7db61-417f-480b-855f-21529eeed698",
+        "usedAt": "2026-11-08T13:14:58",
+        "note": "PM auto-approve: restart steer fix, tool-lazy, timer wake"
+      }
+    ],
+    "2026-11-11": [
+      {
+        "tokenHash": null,
+        "requestId": "74317bfd-2312-4a16-891d-c632c3aa6247",
+        "usedAt": "2026-11-11T17:29:50",
+        "note": "PM auto-approve: wechat plugin router.js patch (/switch all)"
+      },
+      {
+        "tokenHash": null,
+        "requestId": "3221ceb4-06b6-4816-9539-d251109b46e9",
+        "usedAt": "2026-11-11T17:46:34",
+        "note": "PM auto-approve: agent-bus running check + restart-plugin busy check"
+      },
+      {
+        "tokenHash": null,
+        "requestId": "87273756-bcde-4715-ae12-780250aa7497",
+        "usedAt": "2026-11-11T21:14:03",
+        "note": "PM auto-approve: vote->steer, bootstrap, admin menu/settings"
+      }
+    ]
+  }
+}

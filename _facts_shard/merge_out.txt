@@ -1,0 +1,2 @@
+源行 2922 -> 输出 2916 条，冲突 62 组，不合格 0 行
+输出：C:\Users\Chen\Desktop\Pico\PicoPhone\DeepSeekCode\docs\记忆库-事实候选清单.md

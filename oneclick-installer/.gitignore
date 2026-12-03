@@ -1,0 +1,13 @@
+# 载荷与产物都不入库
+payloads/*
+!payloads/.gitkeep
+out/*
+!out/.gitkeep
+*.7z
+*.exe
+manifest.lock.json
+
+*.obj
+*.pdb
+*.ilk
+

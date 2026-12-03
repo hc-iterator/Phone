@@ -1,0 +1,13 @@
+--- adb starting (pid 1628) ---
+11-19 21:03:21.024  1628 12368 I adb     : main.cpp:65 Android Debug Bridge version 1.0.41
+11-19 21:03:21.024  1628 12368 I adb     : main.cpp:65 Version 37.0.1-15733141
+11-19 21:03:21.024  1628 12368 I adb     : main.cpp:65 Installed as C:\Users\Chen\Desktop\Pico\PicoPhone\DeepSeekCode\tools\android\sdk\platform-tools\adb.exe
+11-19 21:03:21.024  1628 12368 I adb     : main.cpp:65 Running on Windows 10.0.19045
+11-19 21:03:21.024  1628 12368 I adb     : main.cpp:65 
+11-19 21:56:36.948  1628  1092 I adb     : transport.cpp:1222 6ce0ec81: connection terminated: read failed
+--- adb starting (pid 10772) ---
+11-21 18:10:18.840 10772  4924 I adb     : main.cpp:65 Android Debug Bridge version 1.0.41
+11-21 18:10:18.840 10772  4924 I adb     : main.cpp:65 Version 37.0.1-15733141
+11-21 18:10:18.840 10772  4924 I adb     : main.cpp:65 Installed as C:\Users\Chen\Desktop\Pico\PicoPhone\DeepSeekCode\tools\android\sdk\platform-tools\adb.exe
+11-21 18:10:18.840 10772  4924 I adb     : main.cpp:65 Running on Windows 10.0.19045
+11-21 18:10:18.840 10772  4924 I adb     : main.cpp:65 

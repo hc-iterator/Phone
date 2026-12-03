@@ -1,0 +1,8 @@
+会话文件：C:\固态盘秘钥\.dsh\sessions\--C-Users-Chen-Desktop-Pico-PicoPhone--\session-a58366b8-c5f6-4d39-8cdb-bfda148d5cc2\session.v4.jsonl.zstd
+user/message 条数=134
+---- 倒数第3条 ----
+{"type":"user/message","seq":3364,"time":1795093679856,"data":{"content":[{"type":"text","text":"这期神了，代码写成这个狗样子，自己都搞错。而且我的指令当时是很清晰的，也不知道为什么会被你们执行成这样。"}],"source":{"kind":"user","rpcId":"56a12254-942c-434a-8010-a5c21e08d041","clientTimeZone":"Asia/Shanghai"},"role":"user","id":"1e208a9f-e306-40c5-99b4-bd1a5e932593"},"surfaceOp":"append"}
+---- 倒数第2条 ----
+{"type":"user/message","seq":3373,"time":1795093834316,"data":{"content":[{"type":"text","text":"现在我认为你不应该只当一条闸门，你应该作为整个项目的权限审核员，把PICOMODE的责任分担一点，所有的危险操作都必须，且只需要经顾你PICOMODE只具有一票否决权和受通知权。也就是说，你和他的地位反转了。此外，我还需要加一个库，这个库并不是项目库，也不是代码库，而是一个用户的语言库是一个插件库。所有的A值ENT都可以把自己收到的任何一条用户消息，给到这个库。这个库也不能消禁agent说的任何话，必须要手动核实聊天记录里确实有这样一条消息，然后会给agent一个token。任何Agent拿到Token一查，确有其事，便可以断定这是用户的圣旨。"}],"source":{"kind":"user","rpcId":"d3d1747a-c783-420e-bc9d-68dd26e03907","clientTimeZone":"Asia/Shanghai"},"role":"user","id":"e8823a9d-ad6b-4326-a80f-cd684d3613a6"},"surfaceOp":"append"}
+---- 倒数第1条 ----
+{"type":"user/message","seq":3382,"time":1795093943795,"data":{"content":[{"type":"text","text":"不要让Agent转述一遍，而是问Agent：你要倒数第几句？问到了，把前多少个字给它，让它确认一下。token要短，两位16进制就足够了，自动循环，按照时间。"}],"source":{"kind":"user","rpcId":"5cd5e024-f4ce-4542-a00a-278e4b3708a4","clientTimeZone":"Asia/Shanghai"},"role":"user","id":"e8bfb06d-a21e-4059-9cf8-1a7f8e723aea"},"surfaceOp":"append"}

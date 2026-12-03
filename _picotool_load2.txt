@@ -1,0 +1,8 @@
+Tracking device serial number C7771D72049EEF63 for reboot
+The device was asked to reboot into BOOTSEL mode so the command can be executed.
+
+Family ID 'rp2350-arm-s' can be downloaded in absolute space:
+  00000000->02000000
+Loading into Flash:   [                              ]  0%Loading into Flash:   [===                           ]  11%Loading into Flash:   [======                        ]  22%Loading into Flash:   [=========                     ]  33%Loading into Flash:   [=============                 ]  44%Loading into Flash:   [================              ]  55%Loading into Flash:   [===================           ]  66%Loading into Flash:   [=======================       ]  77%Loading into Flash:   [==========================    ]  88%Loading into Flash:   [============================= ]  99%Loading into Flash:   [==============================]  100%
+
+The device was asked to reboot back into application mode.
