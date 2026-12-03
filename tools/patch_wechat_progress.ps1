@@ -1,57 +1,141 @@
-# patch_wechat_progress.ps1 —— 微信插件：转发「思考 / 工具调用」进度
+# patch_wechat_progress.ps1 —— 微信通道：把「思考 / 工具调用」进度转发到手机
 #
-# 最终符号方案（用户定稿）：
+# 用户定稿的规则（写死在下面的 ActivityTracker 里）：
 #   思考    进行中 🧠 思考（进行中）      完成 🧠 思考（2.3s）      超10s 🧠 思考（完成，12s）
 #   工具    进行中 ⚙️ read_file（进行中） 完成 ✅ read_file（2.3s）  超10s ✅ read_file（完成，12s）
-#   规则：≤10s 不预发，完成时发一条带真实耗时；>10s 到点先弹"进行中"，完成时再发一条（受 notifyOnFinish 控制）。
-#   全程不出现扳手 🔧。
+#   · ≤10s 返回：不预发，只发一条完成行，耗时取真实值；
+#   · >10s 未返回：先发「进行中」，返回后再发「完成，12s」；
+#   · 纯文本，不带反引号/Markdown（否则微信把 emoji 画成黑白）；
+#   · 每个会话每回合最多 3 条，防刷屏。
 #
-# 改三处：
-#   lib/services.js          readStreamFrame 识别 reasoning/tool-call + ActivityTracker（纯逻辑，可单测）
-#   lib/host.js              接线 + 定时器 + 设置补丁
-#   dist/core/lib/state.js   三个设置默认值 / 解析 / 校验
+# 只改两个文件：
+#   lib\services.js   readStreamFrame 额外解析 reasoning-delta / tool-call-delta / tool-result-delta；
+#                     新增 ActivityTracker（纯逻辑，决定发什么、什么时候发）
+#   lib\host.js       接线：每会话一个 tracker、10 秒定时器、进度消息发送、回合结束清场
 #
-# 每处替换断言"恰好命中 1 次"，改不到就整体中止（绝不半改）。
+# 硬性约束（本脚本自己遵守）：
+#   1. 只写脚本、改文件——不执行插件、不重启 3080 服务；
+#   2. 每处替换先断言「旧串恰好出现 1 次」，一处不符就整体中止，绝不半改；
+#   3. 任何写入前先做 .bak-<时间戳> 备份，写入后跑 node --check，语法错就用备份回滚；
+#   4. 幂等：已打过补丁的文件被识别并跳过，重跑不产生重复插入。
+#
+# 用法：
+#   powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\patch_wechat_progress.ps1 -DryRun
+#   powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\patch_wechat_progress.ps1 -Apply
+#
+# 说明：目标目录（C:\固态盘秘钥\.dsh\...）在工作区之外，写入需要越权审批。
+[CmdletBinding()]
+param(
+    # 只做预检与命中统计，不写任何文件。不传 -Apply 时默认就是 DryRun。
+    [switch]$DryRun,
+    [switch]$Apply,
+    # 插件目录，可覆盖。
+    [string]$PluginDir = 'C:\固态盘秘钥\.dsh\profiles\web\node_modules\dsh-wechat-plugin'
+)
+
+Set-StrictMode -Version 3.0
 $ErrorActionPreference = 'Stop'
-$dir = 'C:\固态盘秘钥\.dsh\profiles\web\node_modules\dsh-wechat-plugin'
-$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+
+# ================================================================ 基础工具
+
+$script:Stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+$script:PatchMark = '[patch_wechat_progress]'
+
+function Fail([string]$message) {
+    throw "$($script:PatchMark) $message"
+}
+
+# 按 UTF-8 无 BOM 读回原文，不做换行归一化，保证写回的字节只差补丁本身。
+function Read-Text([string]$path) {
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { Fail "文件不存在：$path" }
+    return [System.IO.File]::ReadAllText($path, [System.Text.UTF8Encoding]::new($false))
+}
+
+# 把 here-string 模板统一成 LF：文件是 LF 的，这里顺手把编辑器引入的 CRLF 抹平。
+function To-Lf([string]$text) {
+    return ($text -replace "`r`n", "`n")
+}
+
+# 把旧串按「忽略 CRLF 差异」的方式定位：全部转成 LF 再数命中。
+function Count-Hits([string]$text, [string]$needle) {
+    $hay = To-Lf $text
+    $pin = To-Lf $needle
+    return [regex]::Matches($hay, [regex]::Escape($pin)).Count
+}
+
+# 断言 old 在文件里恰好 1 次；返回替换后的全文。任何一处不是 1 次都立即中止。
+function Replace-ExactlyOnce([string]$text, [string]$old, [string]$new, [string]$label) {
+    $hits = Count-Hits $text $old
+    if ($hits -ne 1) {
+        Fail "替换点 [$label] 命中 $hits 次（期望 1 次），已整体中止，未写任何文件"
+    }
+    Write-Host ("  [1/1] {0}" -f $label)
+    return (To-Lf $text).Replace((To-Lf $old), (To-Lf $new))
+}
 
 function Backup-File([string]$path) {
-    $bak = "$path.bak-$stamp"
+    $bak = "$path.bak-$($script:Stamp)"
     Copy-Item -LiteralPath $path -Destination $bak -Force
-    Write-Host "  备份 -> $(Split-Path $bak -Leaf)"
+    Write-Host "  [备份] $(Split-Path -Leaf $bak)"
+    return $bak
 }
 
-function Replace-Exact([string]$text, [string]$old, [string]$new, [string]$label) {
-    $count = ([regex]::Matches($text, [regex]::Escape($old))).Count
-    if ($count -ne 1) { throw "替换点 [$label] 命中 $count 次（期望 1 次），中止，未写任何文件" }
-    Write-Host "  ok  $label"
-    return $text.Replace($old, $new)
-}
+# 写入后做语法检查；失败就用备份盖回去，绝不留半改。
+#
+ # 找不到 node 时（例如本机没有装，或被沙箱挡住子进程）按「已写入，未校验」处理并明确说出来，
+ # 而不是谎称校验通过：脚本的职责是改文件，语法由调用方用 node --check 复核。
+ function Write-Verified([string]$path, [string]$content, [string]$backup) {
+     [System.IO.File]::WriteAllText($path, $content, [System.Text.UTF8Encoding]::new($false))
+     # 用绝对路径调用：只写 "node" 时 PowerShell 会把它当相对路径去解析，可能定位到错的地方。
+     $exe = (Get-Command node -ErrorAction SilentlyContinue)?.Source
+     if ($null -eq $exe) {
+         Write-Host "  [未校验] 找不到 node：$(Split-Path -Leaf $path)" -ForegroundColor Yellow
+         $script:PendingChecks += $path
+         return
+     }
+     # 先清一次退出码：子进程根本没能启动时它保持为 null，据此区分「语法错」与「没校验」。
+     $global:LASTEXITCODE = $null
+     # 先探一次：被策略拦住时这里就失败，不会在最外层的 $ErrorActionPreference='Stop' 下把整段
+     # 补丁中断在半路。
+     $ready = $true
+     try {
+         $null = & $exe --version 2>&1
+     }
+     catch {
+         $ready = $false
+     }
+     if (-not $ready -or $null -eq $LASTEXITCODE) {
+         Write-Host "  [未校验] node 无法执行：$(Split-Path -Leaf $path)" -ForegroundColor Yellow
+         $script:PendingChecks += $path
+         return
+     }
+     $global:LASTEXITCODE = $null
+     $out = & $exe --check $path 2>&1
+     if ($null -eq $LASTEXITCODE) {
+         Write-Host "  [未校验] node 无法执行：$(Split-Path -Leaf $path)" -ForegroundColor Yellow
+         $script:PendingChecks += $path
+         return
+     }
+     if ($LASTEXITCODE -ne 0) {
+         Copy-Item -LiteralPath $backup -Destination $path -Force
+         Fail "node --check 失败（已用备份回滚）：$path`n$($out -join "`n")"
+     }
+     Write-Host "  [node --check] 通过：$(Split-Path -Leaf $path)"
+ }
 
-Write-Host '=== 1. lib/services.js（整体重写）==='
-$servicesPath = Join-Path $dir 'lib\services.js'
-Backup-File $servicesPath
+ # 需要调用方手工复核语法检查的文件。
+ $script:PendingChecks = @()
 
-$services = @'
-/**
- * Host surface this plugin needs, declared locally.
- *
- * The shapes match the official controllers shipped inside DSH. They are declared
- * here rather than imported because an installable bundle must not depend on the
- * host's internal packages at build time — the same approach the official
- * `dsh-orb` bundle takes. Anything missing here simply keeps the plugin pending.
- *
- * @module dsh-wechat/services
- */
+# ================================================================ 补丁正文
 
-/**
- * Candidate field names for a chunk's text, tried in order.
+# ---- services.js：字段名候选表，插在模块注释之后、readStreamFrame 注释之前 ----
+$ServicesKeyTables = @'
+/*
+ * Candidate field names for a chunk's payload, tried in order.
  *
- * The frame shape is host-owned and has changed before, so every candidate is tried
- * rather than one being assumed. Which one matched is reported once through
- * `chunkShape`, so a rename shows up in the boot log instead of silently emptying
- * the message.
+ * The frame shape is host-owned and has been renamed before, so every candidate is tried rather
+ * than one being assumed. Which spelling matched is reported once through `chunkShape`, so a
+ * rename shows up in the boot log instead of silently emptying the progress line.
  */
 const REASONING_KEYS = ['text', 'delta', 'textDelta', 'content', 'reasoning', 'thinking', 'value'];
 const TOOL_NAME_KEYS = ['name', 'toolName', 'tool_name', 'tool'];
@@ -60,6 +144,8 @@ const TOOL_ID_KEYS = ['toolCallId', 'callId', 'id'];
 
 /** First non-empty string among `keys`, or undefined. */
 function firstString(source, keys) {
+    if (source === undefined || source === null)
+        return undefined;
     for (const key of keys) {
         const value = source[key];
         if (typeof value === 'string' && value !== '')
@@ -71,8 +157,8 @@ function firstString(source, keys) {
 /**
  * One-line description of a chunk's fields, for the boot log.
  *
- * Key names plus the first 80 characters of each value: enough to learn the real field
- * names on the first turn, short enough to stay one log line.
+ * Key names plus the first 80 characters of each value: enough to learn the real field names on
+ * the first turn, short enough to stay one log line.
  */
 function describeChunk(chunk) {
     const parts = [];
@@ -92,83 +178,67 @@ function describeChunk(chunk) {
     }
     return parts.join(' ');
 }
+'@
 
-/**
- * Extract the session, visible text, progress signals and completion flag from a stream payload.
- *
- * The frame shape is host-owned, so this reads it defensively and tolerates unknown variants
- * rather than throwing. Getting it wrong fails silently — a mismatched field name means the
- * message is dropped with no error anywhere — so candidate field names are tried in order and
- * the match is reported once through `chunkShape`.
- *
- * @param payload - The `agent/assistant-stream` payload.
- */
-export function readStreamFrame(payload) {
-    const rawId = payload.agent?.session?.id;
-    const sessionId = typeof rawId === 'string' ? rawId : undefined;
-    const withId = sessionId === undefined ? {} : { sessionId };
-    const frame = payload.frame;
-    if (typeof frame !== 'object' || frame === null)
-        return withId;
-    const record = frame;
-    if (record.type === 'end')
-        return { ...withId, completed: true };
-    // The model chunk carries the content; `start` frames carry none.
-    const chunk = record.chunk;
-    if (typeof chunk !== 'object' || chunk === null) {
-        return {
-            ...withId,
-            frameShape: `frame:${Object.keys(record).join(',')};type=${String(record.type)}`,
-        };
-    }
-    const item = chunk;
-    const observed = { ...withId, chunkType: String(item.type) };
-    switch (item.type) {
-        case 'text-delta':
-            // The model's actual output. This path is deliberately untouched: the reply buffer,
-            // the settle window and the quota all hang off it.
-            return typeof item.text === 'string' ? { ...withId, text: item.text, ...observed } : observed;
+# ---- services.js：三个新分支，插在 default 之前 -----------------------------
+$ServicesBranches = @'
         case 'reasoning-delta': {
-            // The model's thinking. Forwarded as one "进行中"/"完成" notice pair, never appended to
-            // the reply: a phone user wants to know it is working, not to read the chain of thought.
+            // The model's thinking. Reported as one 进行中 / 完成 pair and never appended to the reply:
+            // a phone user needs to know it is still working, not to read the chain of thought.
             const reasoning = firstString(item, REASONING_KEYS);
+            if (reasoning === undefined) {
+                return { ...observed, chunkShape: describeChunk(item) };
+            }
             return {
                 ...observed,
-                ...(reasoning === undefined ? {} : { reasoning }),
+                reasoning,
                 chunkShape: describeChunk(item),
             };
         }
         case 'tool-call-delta': {
+            // A tool starting. Its arguments stream in over many chunks, so only the name and the id
+            // matter here: the call ends with a tool result, not with the last argument.
             const name = firstString(item, TOOL_NAME_KEYS);
             const argsDelta = firstString(item, TOOL_ARGS_KEYS);
             const toolId = firstString(item, TOOL_ID_KEYS);
-            if (name === undefined && argsDelta === undefined) {
+            if (name === undefined && argsDelta === undefined && toolId === undefined) {
                 return { ...observed, chunkShape: describeChunk(item) };
             }
             return {
                 ...observed,
                 toolCall: {
                     ...(name === undefined ? {} : { name }),
-                    ...(argsDelta === undefined ? {} : { argsDelta }),
                     ...(toolId === undefined ? {} : { toolId }),
                 },
+                toolPhase: 'start',
                 chunkShape: describeChunk(item),
             };
         }
-        default:
-            // `block-start`, `block-end`, `usage`, `finish`, and anything added later: not
-            // user-visible text.
-            //
-            // `block-end` and `finish` are deliberately not completion signals, even though they
-            // read like ones. `finish` fires once per model step, and a turn that calls tools has
-            // several steps, so flushing on it splits one answer into several WeChat messages. Only
-            // the `end` frame — handled above — closes the turn.
-            return observed;
-    }
-}
+        case 'tool-result-delta': {
+            // A tool returning. Matched by id first: several tools may run inside one step, and the
+            // duration reported has to belong to the call that actually ended.
+            const result = item.result ?? {};
+            const toolId = firstString(item, TOOL_ID_KEYS) ?? firstString(result, TOOL_ID_KEYS);
+            const name = firstString(item, TOOL_NAME_KEYS) ?? firstString(result, TOOL_NAME_KEYS);
+            return {
+                ...observed,
+                toolCall: {
+                    ...(name === undefined ? {} : { name }),
+                    ...(toolId === undefined ? {} : { toolId }),
+                },
+                toolPhase: 'end',
+                chunkShape: describeChunk(item),
+            };
+        }
+'@
 
+# ---- services.js：进度状态机，追加到文件尾 ----------------------------------
+$ServicesTracker = @'
 /** A running activity is announced once it has lasted this long. */
 export const PRE_NOTICE_MS = 10_000;
+
+/** Most progress lines one conversation gets per turn, so a tool-heavy turn cannot flood the chat. */
+export const MAX_NOTICES_PER_TURN = 3;
 
 /** `2.3s` under ten seconds, `12s` above — the two shapes the user asked for. */
 function formatSeconds(ms) {
@@ -178,23 +248,23 @@ function formatSeconds(ms) {
 }
 
 /**
- * Decides **what** progress to send and **when**, never how to send it.
+ * Decide **what** progress to send and **when**; never how to send it.
  *
- * Kept out of the host so it can be tested without a WeChat connection or a DSH host. The rules
- * are the part that is hard to observe in production and easy to get wrong:
+ * Kept out of the host so the rules can be exercised without WeChat or a DSH host. They are the
+ * part that is hard to observe in production and easy to get wrong:
  *
  *   · 思考 and 工具 are mutually exclusive activities — starting one closes the other;
- *   · under ten seconds nothing is sent in advance; the single notice carries the real duration;
- *   · over ten seconds a `进行中` notice goes out at the ten-second mark, and a completion notice
- *     follows unless `notifyOnFinish` is turned off;
- *   · only the turn end resets the tracker.
+ *   · under ten seconds nothing is announced; the single notice carries the real duration;
+ *   · at ten seconds a `进行中` notice goes out, and the completion notice follows;
+ *   · a turn spends at most three notices, and only the turn end clears what is open.
  *
- * Notices use two symbols only: 🧠 for thinking, and ⚙️ while a tool runs / ✅ once it finished.
- * No wrench, by request.
+ * The two symbols are the user's: 🧠 for thinking, ⚙️ while a tool runs, ✅ once it finished.
+ * Strings are plain text on purpose — Markdown would render the emoji monochrome in WeChat.
  */
 export class ActivityTracker {
     #options = { forwardThinking: true, forwardToolCalls: true, notifyOnFinish: true };
     #current;
+    #spent = 0;
 
     /** Apply settings; unknown keys are ignored so a partial object is safe. */
     configure(options) {
@@ -206,9 +276,15 @@ export class ActivityTracker {
         }
     }
 
-    /** Start a new turn. */
+    /** Start a new turn: nothing open, full notice allowance. */
     reset() {
         this.#current = undefined;
+        this.#spent = 0;
+    }
+
+    /** Notices already sent this turn. */
+    get spent() {
+        return this.#spent;
     }
 
     /** Whether an activity is open (the host uses this to arm the pre-notice timer). */
@@ -224,25 +300,38 @@ export class ActivityTracker {
         return current.startAt + PRE_NOTICE_MS;
     }
 
-    #begin(kind, name, now) {
-        const current = this.#current;
-        const startedAt = now;
-        this.#current = { kind, name, startAt: startedAt, preSent: false };
-        return current === undefined ? [] : this.#finish(current, now);
+    /** One notice, spending from the per-turn allowance. */
+    #emit(line) {
+        if (this.#spent >= MAX_NOTICES_PER_TURN)
+            return [];
+        this.#spent += 1;
+        return [line];
     }
 
+    /** Close the open activity and report it, unless the turn's allowance is gone. */
     #finish(current, now) {
         const elapsed = Math.max(0, now - current.startAt);
-        if (current.preSent === true) {
-            if (this.#options.notifyOnFinish !== true)
-                return [];
-            return [current.kind === 'thinking'
-                    ? `🧠 思考（完成，${formatSeconds(elapsed)}）`
-                    : `✅ ${current.name}（完成，${formatSeconds(elapsed)}）`];
-        }
-        return [current.kind === 'thinking'
-                ? `🧠 思考（${formatSeconds(elapsed)}）`
-                : `✅ ${current.name}（${formatSeconds(elapsed)}）`];
+        if (current.preSent === true && this.#options.notifyOnFinish !== true)
+            return [];
+        const label = current.kind === 'thinking' ? '🧠 思考' : `✅ ${current.name}`;
+        const body = current.preSent === true
+            ? `${label}（完成，${formatSeconds(elapsed)}）`
+            : `${label}（${formatSeconds(elapsed)}）`;
+        return this.#emit(body);
+    }
+
+    #close(now) {
+        const current = this.#current;
+        if (current === undefined)
+            return [];
+        this.#current = undefined;
+        return this.#finish(current, now);
+    }
+
+    #begin(kind, name, now) {
+        const notices = this.#close(now);
+        this.#current = { kind, name, startAt: now, preSent: false };
+        return notices;
     }
 
     /** Feed a thinking delta. */
@@ -252,10 +341,8 @@ export class ActivityTracker {
         if (typeof text !== 'string' || text === '')
             return [];
         const current = this.#current;
-        if (current !== undefined && current.kind === 'thinking') {
-            // Same activity: only the ten-second mark can produce a notice here.
+        if (current !== undefined && current.kind === 'thinking')
             return this.onTick(now);
-        }
         return this.#begin('thinking', undefined, now);
     }
 
@@ -268,12 +355,26 @@ export class ActivityTracker {
         const name = typeof toolCall.name === 'string' && toolCall.name !== '' ? toolCall.name : 'tool';
         const id = typeof toolCall.toolId === 'string' && toolCall.toolId !== '' ? toolCall.toolId : name;
         const current = this.#current;
-        if (current !== undefined && current.kind === 'tool' && current.id === id) {
+        if (current !== undefined && current.kind === 'tool' && current.id === id)
             return this.onTick(now);
-        }
         const notices = this.#begin('tool', name, now);
         this.#current.id = id;
         return notices;
+    }
+
+    /** A tool returned: close its activity and report the real duration. */
+    onToolEnd(toolCall, now) {
+        if (this.#options.forwardToolCalls !== true)
+            return [];
+        const current = this.#current;
+        if (current === undefined || current.kind !== 'tool')
+            return [];
+        const id = toolCall !== undefined && typeof toolCall.toolId === 'string' && toolCall.toolId !== ''
+            ? toolCall.toolId
+            : current.id;
+        if (id !== current.id)
+            return [];
+        return this.#close(now);
     }
 
     /**
@@ -286,99 +387,116 @@ export class ActivityTracker {
         const current = this.#current;
         if (current === undefined || current.kind !== 'thinking')
             return [];
-        this.#current = undefined;
-        return this.#finish(current, now);
+        return this.#close(now);
     }
 
-    /** Timer callback: emit `进行中` when the ten-second mark has passed. */
+    /** Timer callback: emit `进行中` once the ten-second mark has passed. */
     onTick(now) {
         const current = this.#current;
         if (current === undefined || current.preSent === true)
             return [];
         if (now - current.startAt < PRE_NOTICE_MS)
             return [];
+        // Marked as announced even when no line goes out, so the finish line stays one notice.
         current.preSent = true;
-        return [current.kind === 'thinking' ? '🧠 思考（进行中）' : `⚙️ ${current.name}（进行中）`];
+        const label = current.kind === 'thinking' ? '🧠 思考' : null;
+        return this.#emit(label === null ? `⚙️ ${current.name}（进行中）` : `${label}（进行中）`);
     }
 
     /** Turn end: close whatever is open. */
     onTurnEnd(now) {
-        const current = this.#current;
-        this.#current = undefined;
-        if (current === undefined)
-            return [];
-        return this.#finish(current, now);
+        return this.#close(now);
     }
 }
-//# sourceMappingURL=services.js.map
 '@
-[System.IO.File]::WriteAllText($servicesPath, $services, (New-Object System.Text.UTF8Encoding($false)))
-Write-Host "  写入 $((Get-Item $servicesPath).Length) 字节"
 
-Write-Host '=== 2. lib/host.js ==='
-$hostPath = Join-Path $dir 'lib\host.js'
-Backup-File $hostPath
-$hostText = [System.IO.File]::ReadAllText($hostPath)
-
-$hostText = Replace-Exact $hostText `
-    'import { readStreamFrame, } from "./services.js";' `
-    "import { readStreamFrame, ActivityTracker, PRE_NOTICE_MS, } from `"./services.js`";`n/** Per-session progress trackers (thinking / tool-call notices), keyed by session id. */`nconst progressTrackers = new Map();`n/** Pending `进行中` timers, keyed by session id. */`nconst progressTimers = new Map();" `
-    'A 导入 + 模块级状态'
-
-$hostText = Replace-Exact $hostText `
-    '        const { sessionId, text, completed, chunkType, frameShape } = readStreamFrame(payload);' `
-    '        const { sessionId, text, completed, chunkType, frameShape, reasoning, toolCall, chunkShape } = readStreamFrame(payload);' `
-    'B 解构新字段'
-
-$hostText = Replace-Exact $hostText `
-    "        if (frameShape !== undefined)`n            this.#recordOnce('#frameShapes', ``stream frame shape: `${'$'}{frameShape}``);`n        if ((text === undefined || text === '') && completed !== true)`n            return;" `
-    "        if (frameShape !== undefined)`n            this.#recordOnce('#frameShapes', ``stream frame shape: `${'$'}{frameShape}``);`n        // One-time field-shape observation for the two chunks we forward: this is how the real field`n        // names get confirmed at runtime instead of being guessed a second time.`n        if (chunkShape !== undefined)`n            this.#recordOnce(``#chunkShape:${'$'}{chunkType ?? '?'}``, ``chunk shape ${'$'}{chunkType}: `${'$'}{chunkShape}``);`n        const hasProgress = reasoning !== undefined || toolCall !== undefined;`n        if ((text === undefined || text === '') && completed !== true && !hasProgress)`n            return;" `
-    'C 字段形状日志 + 不丢弃进度帧'
-
-$hostText = Replace-Exact $hostText `
-    "            if (text !== undefined)`n                entry.text += text;" `
-    "            await this.#forwardProgress(sessionId, conversation, { text, reasoning, toolCall, completed });`n            if (text !== undefined)`n                entry.text += text;" `
-    'D 进度转发调用'
-
-$hostText = Replace-Exact $hostText `
-    "    /** Send and clear the buffered reply for a session. */`n    async #flushReply(sessionId) {" `
-    @'
+# ---- host.js：帧的决策入口 + 发送 + 定时器，插在 onAssistantFrame 之前 ----
+$HostProgressMethods = @'
     /**
-     * Send one batch of progress notices for a conversation.
+     * Progress for the phone: decide from one stream frame what to announce, then send it.
      *
-     * Notices are ordinary text messages, so they take the same quota and the same reply token as
-     * the answer itself; a turn that produces none costs nothing.
+     * Separate from {@link onAssistantFrame} on purpose. Text accumulation, its settle window and
+     * the quota are untouched, and a turn that only thinks (so produces no visible text) still says
+     * something on the phone — which is what stops a long silent turn from looking like a dead
+     * channel. Progress is best effort: it never throws into the reply path.
+     *
+     * @param payload - The `agent/assistant-stream` payload.
      */
-    async #sendNotices(binding, notices) {
-        if (notices.length === 0)
+    noteAssistantFrame(payload) {
+        const frame = readStreamFrame(payload);
+        const { sessionId, text, completed, reasoning, toolCall, toolPhase, chunkShape, chunkType } = frame;
+        if (sessionId === undefined)
             return;
-        const state = await this.#store.read();
-        const account = state.accounts[binding.accountId];
-        if (account === undefined)
+        const existing = this.#progress.get(sessionId);
+        if (existing === undefined && reasoning === undefined && toolCall === undefined)
             return;
-        for (const notice of notices) {
-            try {
-                await this.#reply(account, binding.conversationId, binding.peerId, notice);
-            }
-            catch (error) {
-                this.#recordError(`进度转发失败: ${error instanceof Error ? error.message : String(error)}`);
-            }
+        /*
+         * Learn the real field names on the first turn instead of guessing twice: this is the only
+         * way a renamed chunk shows up as a log line rather than as silently missing notices.
+         */
+        if (chunkShape !== undefined) {
+            this.#recordOnce(`#chunkShape:${String(chunkType)}`, `chunk shape ${String(chunkType)}: ${chunkShape}`);
         }
+        const tracker = existing ?? new ActivityTracker();
+        if (completed === true) {
+            const notices = tracker.onTurnEnd(Date.now());
+            void this.#sendNotices(sessionId, notices);
+            this.#clearProgress(sessionId);
+            return;
+        }
+        /*
+         * Read through the synchronous settings cache: this runs inside the stream handler, which
+         * must not await, or two frames of one answer could interleave.
+         */
+        const settings = this.#settingsNow();
+        const trackerOptions = {
+            forwardThinking: settings.forwardThinking ?? true,
+            forwardToolCalls: settings.forwardToolCalls ?? true,
+            notifyOnFinish: settings.notifyOnFinish ?? true,
+        };
+        tracker.configure(trackerOptions);
+        const now = Date.now();
+        const notices = [];
+        if (typeof text === 'string' && text !== '')
+            notices.push(...tracker.onOtherActivity(now));
+        if (typeof reasoning === 'string' && reasoning !== '')
+            notices.push(...tracker.onReasoning(reasoning, now));
+        if (toolCall !== undefined && toolPhase === 'start')
+            notices.push(...tracker.onToolDelta(toolCall, now));
+        if (toolCall !== undefined && toolPhase === 'end')
+            notices.push(...tracker.onToolEnd(toolCall, now));
+        if (text === undefined && reasoning === undefined && toolCall === undefined)
+            return;
+        this.#progress.set(sessionId, tracker);
+        this.#armProgressTimer(sessionId, tracker);
+        if (notices.length > 0)
+            void this.#sendNotices(sessionId, notices);
+    }
+    /** Drop the pending pre-notice timer for a session and forget its tracker. */
+    #clearProgress(sessionId) {
+        const pending = this.#progressTimers.get(sessionId);
+        if (pending !== undefined) {
+            clearTimeout(pending.timer);
+            this.#progressTimers.delete(sessionId);
+        }
+        this.#progress.delete(sessionId);
     }
     /**
-     * Arm the `进行中` timer for a running activity, if one is pending.
+     * Arm the ten-second notice, or clear it when the open activity has finished.
      *
-     * The activity itself may go quiet — a tool that hangs produces no further deltas — so the
-     * ten-second mark cannot be detected from the stream alone. One timer per session is enough:
-     * only one activity runs at a time.
+     * The activity may go quiet — a tool that hangs produces no further deltas — so the mark cannot
+     * be detected from the stream alone. One timer per session is enough: activities never overlap.
+     *
+     * @param sessionId - Session whose tracker changed.
+     * @param tracker - The tracker it changed on.
      */
-    #armProgressTimer(sessionId, binding, tracker) {
+    #armProgressTimer(sessionId, tracker) {
         const due = tracker.dueAt;
-        const existing = progressTimers.get(sessionId);
+        const existing = this.#progressTimers.get(sessionId);
         if (due === null) {
             if (existing !== undefined) {
                 clearTimeout(existing.timer);
-                progressTimers.delete(sessionId);
+                this.#progressTimers.delete(sessionId);
             }
             return;
         }
@@ -387,100 +505,202 @@ $hostText = Replace-Exact $hostText `
         if (existing !== undefined)
             clearTimeout(existing.timer);
         const timer = setTimeout(() => {
-            progressTimers.delete(sessionId);
-            const live = progressTrackers.get(sessionId);
+            this.#progressTimers.delete(sessionId);
+            const live = this.#progress.get(sessionId);
             if (live === undefined)
                 return;
-            void this.#sendNotices(binding, live.onTick(Date.now()));
+            void this.#sendNotices(sessionId, live.onTick(Date.now()));
         }, Math.max(0, due - Date.now()));
         timer.unref?.();
-        progressTimers.set(sessionId, { due, timer });
+        this.#progressTimers.set(sessionId, { due, timer });
     }
     /**
-     * Forward thinking / tool-call progress to WeChat.
+     * Send progress notices as ordinary text messages.
      *
-     * Deliberately separate from the reply buffer: text-delta accumulation, the settle window and
-     * the quota keep working exactly as before, and a turn that only thinks (no visible text)
-     * still says something on the phone. Which notices to send is decided by ActivityTracker, which
-     * is unit tested; this method only does the I/O and the timer.
+     * They take the same quota and reply token as the answer: a turn that produces none costs
+     * nothing, and a send that fails is recorded rather than thrown, because the answer itself must
+     * still arrive even if a progress line could not.
+     *
+     * @param sessionId - Session the notices belong to.
+     * @param notices - Plain-text lines, already rendered.
      */
-    async #forwardProgress(sessionId, binding, frame) {
-        const settings = this.#settingsNow();
-        let tracker = progressTrackers.get(sessionId);
-        if (tracker === undefined) {
-            tracker = new ActivityTracker();
-            progressTrackers.set(sessionId, tracker);
-        }
-        tracker.configure({
-            forwardThinking: settings.forwardThinking,
-            forwardToolCalls: settings.forwardToolCalls,
-            notifyOnFinish: settings.notifyOnFinish,
-        });
-        const now = Date.now();
-        const notices = [];
-        if (typeof frame.text === 'string' && frame.text !== '')
-            notices.push(...tracker.onOtherActivity(now));
-        if (typeof frame.reasoning === 'string' && frame.reasoning !== '')
-            notices.push(...tracker.onReasoning(frame.reasoning, now));
-        if (frame.toolCall !== undefined)
-            notices.push(...tracker.onToolDelta(frame.toolCall, now));
-        if (frame.completed === true) {
-            notices.push(...tracker.onTurnEnd(now));
-            const pending = progressTimers.get(sessionId);
-            if (pending !== undefined) {
-                clearTimeout(pending.timer);
-                progressTimers.delete(sessionId);
+    async #sendNotices(sessionId, notices) {
+        if (notices.length === 0)
+            return;
+        const target = await this.#conversationForSession(sessionId);
+        if (target === undefined)
+            return;
+        const settings = await this.#settings();
+        for (const notice of notices) {
+            try {
+                await this.#sendWithinLimit(target.account, target.conversationId, target.peerId, notice, settings, target.contextToken);
             }
-            progressTrackers.delete(sessionId);
+            catch (error) {
+                this.#recordError(`进度转发失败: ${error instanceof Error ? error.message : String(error)}`);
+            }
         }
-        else {
-            this.#armProgressTimer(sessionId, binding, tracker);
-        }
-        await this.#sendNotices(binding, notices);
     }
-    /** Send and clear the buffered reply for a session. */
-    async #flushReply(sessionId) {
-'@ `
-    'E 新增 #sendNotices / #armProgressTimer / #forwardProgress'
+'@
 
-$hostText = Replace-Exact $hostText `
-    "      if (typeof body.requireConfirmation === 'boolean') {`n          patch.requireConfirmation = body.requireConfirmation;`n      }" `
-    "      if (typeof body.requireConfirmation === 'boolean') {`n          patch.requireConfirmation = body.requireConfirmation;`n      }`n      if (typeof body.forwardThinking === 'boolean')`n          patch.forwardThinking = body.forwardThinking;`n      if (typeof body.forwardToolCalls === 'boolean')`n          patch.forwardToolCalls = body.forwardToolCalls;`n      if (typeof body.notifyOnFinish === 'boolean')`n          patch.notifyOnFinish = body.notifyOnFinish;" `
-    'F 设置补丁接收三个新键'
+# ================================================================ 预检
 
-[System.IO.File]::WriteAllText($hostPath, $hostText, (New-Object System.Text.UTF8Encoding($false)))
-Write-Host "  写入 $((Get-Item $hostPath).Length) 字节"
-
-Write-Host '=== 3. dist/core/lib/state.js ==='
-$statePath = Join-Path $dir 'dist\core\lib\state.js'
-Backup-File $statePath
-$stateText = [System.IO.File]::ReadAllText($statePath)
-
-$stateText = Replace-Exact $stateText `
-    "      autoReplyAttachments: true,`n      requireConfirmation: true," `
-    "      autoReplyAttachments: true,`n      requireConfirmation: true,`n      forwardThinking: true,`n      forwardToolCalls: true,`n      notifyOnFinish: true," `
-    'G DEFAULT_SETTINGS'
-
-$stateText = Replace-Exact $stateText `
-    "          requireConfirmation: stored.requireConfirmation ?? DEFAULT_SETTINGS.requireConfirmation," `
-    "          requireConfirmation: stored.requireConfirmation ?? DEFAULT_SETTINGS.requireConfirmation,`n          forwardThinking: stored.forwardThinking ?? DEFAULT_SETTINGS.forwardThinking,`n          forwardToolCalls: stored.forwardToolCalls ?? DEFAULT_SETTINGS.forwardToolCalls,`n          notifyOnFinish: stored.notifyOnFinish ?? DEFAULT_SETTINGS.notifyOnFinish," `
-    'H resolveSettings'
-
-$stateText = Replace-Exact $stateText `
-    "      requireConfirmation: (raw) => (typeof raw === 'boolean' ? raw : undefined)," `
-    "      requireConfirmation: (raw) => (typeof raw === 'boolean' ? raw : undefined),`n      forwardThinking: (raw) => (typeof raw === 'boolean' ? raw : undefined),`n      forwardToolCalls: (raw) => (typeof raw === 'boolean' ? raw : undefined),`n      notifyOnFinish: (raw) => (typeof raw === 'boolean' ? raw : undefined)," `
-    'I SETTING_VALIDATORS'
-
-[System.IO.File]::WriteAllText($statePath, $stateText, (New-Object System.Text.UTF8Encoding($false)))
-Write-Host "  写入 $((Get-Item $statePath).Length) 字节"
-
-Write-Host '=== 4. node --check ==='
-$bad = 0
-foreach ($f in @($servicesPath, $hostPath, $statePath)) {
-    $out = & node --check $f 2>&1
-    if ($LASTEXITCODE -ne 0) { Write-Host "  语法错误: $f" -ForegroundColor Red; $out | ForEach-Object { "    $_" }; $bad = 1 }
-    else { Write-Host "  ok  $(Split-Path $f -Leaf)" }
+Write-Host '=== 0. 预检 ==='
+if (-not (Test-Path -LiteralPath $PluginDir -PathType Container)) {
+    Fail "插件目录不存在：$PluginDir"
 }
-if ($bad -ne 0) { exit 1 }
-Write-Host "完成（备份后缀 .bak-$stamp）" -ForegroundColor Green
-Write-Host "注意：未重启，未生效。"
+$servicesPath = Join-Path $PluginDir 'lib\services.js'
+$hostPath = Join-Path $PluginDir 'lib\host.js'
+
+$services = Read-Text $servicesPath
+$hostText = Read-Text $hostPath
+Write-Host ("  services.js {0} 字符；host.js {1} 字符" -f $services.Length, $hostText.Length)
+
+$servicesDone = (Count-Hits $services 'export class ActivityTracker') -eq 1
+# host 侧补丁的标志是方法定义；注册点里也会出现同名调用，所以只认定义那一处。
+$hostDone = (Count-Hits $hostText '    noteAssistantFrame(payload) {') -eq 1
+if ($servicesDone -and $hostDone) {
+    Write-Host '=== 已打过补丁，跳过（幂等）===' -ForegroundColor Green
+    return
+}
+if ($servicesDone -xor $hostDone) {
+    Fail "两个文件补丁状态不一致（services=$servicesDone，host=$hostDone），请人工核对后再跑"
+}
+
+# ================================================================ 1. services.js
+
+Write-Host '=== 1. lib/services.js ==='
+
+# 1a 字段名候选表：插在模块注释之后（@module 行的下一行是 */ ，用整段模块注释放锚）
+$services = Replace-ExactlyOnce $services `
+    @'
+ * @module dsh-wechat/services
+ */
+'@ `
+    (@'
+ * @module dsh-wechat/services
+ */
+'@ + "`n" + $ServicesKeyTables) `
+    'S1 字段名候选表与 firstString / describeChunk'
+
+# 1b 三个新分支：插在 default 之前（旧串 = default 行 + 其注释首行，共两条；见下方 DefaultHead）
+$defaultHead = @'
+        default:
+            // `reasoning-delta`, `block-start`, `block-end`, `usage`, `finish`, and anything added
+'@
+$services = Replace-ExactlyOnce $services `
+    $defaultHead `
+    ($ServicesBranches + $defaultHead) `
+    'S2 reasoning-delta / tool-call-delta / tool-result-delta 分支'
+
+# 1c 注释同步：结果帧同样不是用户可见文本
+$services = Replace-ExactlyOnce $services `
+    '            // later: not user-visible text.' `
+    '            // later (a tool result included; the progress tracker reads those): not user-visible text.' `
+    'S3 default 注释更新'
+
+# 1d 状态机追加到文件尾，保留 sourceMappingURL 为最后一行
+$services = Replace-ExactlyOnce $services `
+    '//# sourceMappingURL=services.js.map' `
+    ($ServicesTracker.TrimEnd("`n") + "`n//# sourceMappingURL=services.js.map") `
+    'S4 ActivityTracker 状态机'
+
+# ================================================================ 2. host.js
+
+Write-Host '=== 2. lib/host.js ==='
+
+# 2a 导入
+$hostText = Replace-ExactlyOnce $hostText `
+    'import { readStreamFrame, } from "./services.js";' `
+    'import { ActivityTracker, readStreamFrame, } from "./services.js";' `
+    'H1 导入 ActivityTracker'
+
+# 2b 每会话状态字段，插在 #seenShapes 之后
+$hostText = Replace-ExactlyOnce $hostText `
+    @'
+    /** Observations already written to the log, bucketed so each distinct value logs once. */
+    #seenShapes = new Map();
+'@ `
+    (@'
+    /** Observations already written to the log, bucketed so each distinct value logs once. */
+    #seenShapes = new Map();
+    /**
+     * Progress trackers for the phone, keyed by session id.
+     *
+     * Present only for sessions that emitted thinking or a tool call since the last turn ended,
+     * which is what keeps a desktop-only conversation from growing an entry.
+     */
+    #progress = new Map();
+    /** Pending `进行中` timers, keyed by session id. */
+    #progressTimers = new Map();
+'@) `
+    'H2 #progress / #progressTimers 字段'
+
+# 2c 方法：插在 onAssistantFrame 之前
+$hostText = Replace-ExactlyOnce $hostText `
+    @'
+    onAssistantFrame(payload) {
+        const { sessionId, text, completed, chunkType, frameShape } = readStreamFrame(payload);
+'@ `
+    ($HostProgressMethods + @'
+    onAssistantFrame(payload) {
+        const { sessionId, text, completed, chunkType, frameShape } = readStreamFrame(payload);
+'@) `
+    'H3 noteAssistantFrame / 定时器 / #sendNotices'
+
+# 2d 注册：与回复流处理并排，同一 effect 内
+$hostText = Replace-ExactlyOnce $hostText `
+    @'
+            const detachStream = ctx.on('agent/assistant-stream', (payload) => {
+                runtime.onAssistantFrame(payload);
+            }, { global: true });
+'@ `
+    @'
+            const detachStream = ctx.on('agent/assistant-stream', (payload) => {
+                runtime.noteAssistantFrame(payload);
+                runtime.onAssistantFrame(payload);
+            }, { global: true });
+'@ `
+    'H4 注册进度帧处理'
+
+# 2e 回合结束时把还没发完的进度线一并清掉，不留给下个回合
+$hostText = Replace-ExactlyOnce $hostText `
+    @'
+    async flushReplies() {
+'@ `
+    @'
+    async flushReplies() {
+        // A turn that is ending owes the phone no further gear lines.
+        for (const sessionId of [...this.#progressTimers.keys()])
+            this.#clearProgress(sessionId);
+'@ `
+    'H5 flushReplies 清场'
+
+# ================================================================ 3. 落盘
+
+Write-Host '=== 3. 写入与校验 ==='
+if (-not $Apply) {
+    Write-Host '=== -DryRun：全部断言命中，未写任何文件 ===' -ForegroundColor Green
+    Write-Host '    加 -Apply 才会真正写入（需要越权审批）。'
+    return
+}
+
+$servicesBak = Backup-File $servicesPath
+Write-Verified $servicesPath $services $servicesBak
+
+$hostBak = Backup-File $hostPath
+try {
+    Write-Verified $hostPath $hostText $hostBak
+}
+catch {
+    # host.js 失败：services.js 也一并回滚，保持两份文件同步。
+    Copy-Item -LiteralPath $servicesBak -Destination $servicesPath -Force
+    Write-Host "  [回滚] services.js <- $(Split-Path -Leaf $servicesBak)" -ForegroundColor Yellow
+    throw
+}
+
+Write-Host "=== 完成（备份后缀 .bak-$($script:Stamp)）===" -ForegroundColor Green
+if ($script:PendingChecks.Count -gt 0) {
+    Write-Host '    以下文件已写入但未校验语法，请用 node --check 复核：' -ForegroundColor Yellow
+    foreach ($pending in $script:PendingChecks) { Write-Host "      $pending" }
+}
+Write-Host '    未执行插件、未重启 3080 服务；下次重启后生效。'
