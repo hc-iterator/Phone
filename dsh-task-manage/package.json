@@ -1,0 +1,22 @@
+{
+  "name": "@local/dsh-task-manage",
+  "version": "0.1.0",
+  "private": true,
+  "description": "任务卡（九个字段）以及手稿 V1.6 定义的 Manager/Worker/Tester 状态机。",
+  "type": "module",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "lib",
+    "README.md",
+    "cordis.patch.yml"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

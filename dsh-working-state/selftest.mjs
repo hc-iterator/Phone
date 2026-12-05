@@ -172,5 +172,6 @@ console.log('[9] 状态文件损坏');
 
 console.log(`\n共 ${checks} 项检查，失败 ${failures} 项`);
 console.log(failures === 0 ? 'SELFTEST=PASS' : 'SELFTEST=FAIL');
+console.log(`\nRESULT: ${checks - failures}/${checks} passed`);
 try { fs.rmSync(HOME, { recursive: true, force: true }); } catch { /* ignore */ }
 process.exitCode = failures === 0 ? 0 : 1;

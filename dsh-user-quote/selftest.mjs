@@ -72,5 +72,6 @@ if (tA === tB) {
   check('未碰撞的两个 token 各自独立', lookupToken(tA).seq !== lookupToken(tB).seq)
 }
 
-console.log(`\n结果：${pass} 过 / ${fail} 败`)
-process.exit(fail === 0 ? 0 : 1)
+const total = pass + fail;
+console.log(`\nRESULT: ${pass}/${total} passed`)
+process.exit(pass === total ? 0 : 1)

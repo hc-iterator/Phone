@@ -3,8 +3,8 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Identity-driven memory policy: managers compress to tombstones, workers summarize or discard, votes are collapsed, tombstones are paged.",
+  "description": "按身份定记忆策略：manager 压缩成墓碑，worker 只留事实与经验（过程丢弃），投票折叠；墓碑超限收纳，查询分页。",
   "exports": { ".": "./index.js", "./package.json": "./package.json" },
   "dsh": { "bundle": { "patch": "./cordis.patch.yml" } },
-  "meta": { "title": "Memory Policy", "description": "按身份决定记忆策略：manager/approver 压缩成墓碑；worker/tester 摘要或丢弃。" }
+  "meta": { "title": "Memory Policy", "description": "按身份定记忆策略：manager 压缩成墓碑，worker 只留事实与经验（过程丢弃），投票折叠；墓碑超限收纳，查询分页。" }
 }

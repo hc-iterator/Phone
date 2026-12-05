@@ -33,12 +33,13 @@ const ok = (name, cond, extra = '') => {
 // 1-4 身份 → 策略
 ok('1 manager 走压缩', T.policyFor('manager') === 'compress');
 ok('2 approver 走压缩', T.policyFor('approver') === 'compress');
-ok('3 worker 走摘要', T.policyFor('worker') === 'summarize');
-ok('4 tester 走摘要', T.policyFor('tester') === 'summarize');
+// V1.6：worker/tester 由「摘要」改成「直接丢弃过程，只留事实+经验」。
+ok('3 worker 走丢弃', T.policyFor('worker') === 'discard');
+ok('4 tester 走丢弃', T.policyFor('tester') === 'discard');
 
 // 5 未知身份回落
 ok('5a 未知身份回落 compress', T.policyFor('root') === 'compress' && T.policyFor(undefined) === 'compress' && T.policyFor('') === 'compress');
-ok('5b 大小写不敏感', T.policyFor('MANAGER') === 'compress' && T.policyFor('Worker') === 'summarize');
+ok('5b 大小写不敏感', T.policyFor('MANAGER') === 'compress' && T.policyFor('Worker') === 'discard');
 
 // 6 无好经验 → 丢弃
 ok('6 worker 无好经验丢弃', T.decideAtThreshold('worker', { hasGoodExperience: false }) === 'discard');

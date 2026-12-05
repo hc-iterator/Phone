@@ -114,3 +114,11 @@ node test\task-memory.test.mjs
 
 覆盖：卡字段完整 / 父卡不含子细节 / 预算裁剪且 keyFacts 保住 / 存储与 recall 读回 /
 pin 不被换出 / 墓碑一行索引 / 渲染只留摘要不含过程 / 门控四种组合。
+
+## 安装
+
+```powershell
+plugin_manager install_bundle "C:\Users\Chen\Desktop\Pico\PicoPhone\dsh-plugins\dsh-task-memory"
+```
+
+装完**重启 DSH** 才生效（插件模块是进程级缓存）。也可以跑 `pwsh -File dsh-plugins\install.ps1 -Plugins dsh-task-memory` 一次装好 junction 与挂载行。

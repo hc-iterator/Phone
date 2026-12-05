@@ -151,11 +151,87 @@ export function recordVote(state, sid, decision, reason, now = Date.now()) {
 }
 
 /** 按时间推进后台阶段。返回 { state, nudge }。 */
-export function tick(state, now = Date.now()) {
+/**
+ * 2026-12-04 用户要求：表决不许被"投不了票的会话"永久卡死。
+ * 只要目标里还有没投票的（已挂 / 没反应），超时后自动降级为「允许重启 + 记录未响应」。
+ * 纯函数，可单测。
+ */
+/**
+ * 2026-12-04 用户口径：投票范围只取「在跑的会话」。
+ * 纯函数（可单测）：items 是 sessionController.list() 的条目。
+ *   running === true                ⇒ 投
+ *   running 且有 parentSessionId    ⇒ 父会话也投（子 agent 在跑）
+ *   running === false / undefined   ⇒ 不投（空闲、已死都不阻塞重启）
+ * 审批岗按原制度单独加入。
+ */
+export function pickVoteTargets(items = [], requester = '', approvalId = null, approvalAlive = true) {
+  const union = new Set();
+  const req = String(requester || '');
+  for (const s of Array.isArray(items) ? items : []) {
+    if (!s || s.running !== true) continue;
+    const id = String(s.sessionId || '');
+    if (id && id !== req) union.add(id);
+    if (s.parentSessionId) {
+      const parent = String(s.parentSessionId);
+      if (parent !== req) union.add(parent);
+    }
+  }
+  const ap = approvalId ? String(approvalId) : null;
+  if (ap && ap !== req && approvalAlive) union.add(ap);
+  return [...union];
+}
+/**
+ * 2026-12-05 用户定：**任何"重启/恢复"类通知都不发给权限管理员（approver）**。
+ * 判据只读 %%DSH_HOME%%\session-settings\<id>.json 的 identity；
+ * 读不到文件 → 按旧逻辑照发（无设置者不算 approver）。
+ */
+export function identityOfSession(sessionId, home = '') {
+  try {
+    const base = home || process.env.DSH_HOME || path.join(os.homedir(), '.dsh');
+    const file = path.join(base, 'session-settings', `${String(sessionId || '')}.json`);
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return String(parsed && parsed.identity ? parsed.identity : '');
+  } catch { return ''; }
+}
+
+/** 恢复/重启类通知是否该跳过这个接收者（只有 approver 会被跳过） */
+export function skipRestartNotice(sessionId, home = '') {
+  return identityOfSession(sessionId, home) === 'approver';
+}
+export function degradeIfStuck(state, now = Date.now(), isAlive = () => true) {
+  if (!state || state.phase !== 'collecting') return { state, degraded: false, nonResponders: [] };
+  const targets = Array.isArray(state.targets) ? state.targets : [];
+  const votes = state.votes || {};
+  // 只把「确实投不了票」的会话算未响应：还活着的只是慢，走原来的过期路径。
+  const nonResponders = targets.filter((t) => {
+    if (votes[t]) return false;
+    try { return isAlive(t) !== true; } catch { return true; }
+  });
+  if (nonResponders.length === 0) return { state, degraded: false, nonResponders: [] };
+  const at = new Date(now).toISOString();
+  return {
+    state: {
+      ...state,
+      phase: 'approved',
+      approvedAt: at,
+      approvals: [...(Array.isArray(state.approvals) ? state.approvals : []), { by: 'auto:unresponsive', at, nonResponders }],
+      nonResponders,
+    },
+    degraded: true,
+    nonResponders,
+  };
+}
+export function tick(state, now = Date.now(), isAlive = () => true) {
   if (!state || state.phase !== 'collecting') return { state, nudge: false };
   const at = Date.parse(state.at);
   if (!Number.isFinite(at)) return { state, nudge: false };
-  if (now - at >= EXPIRE_MS) return { state: { ...state, phase: 'expired' }, nudge: false };
+  if (now - at >= EXPIRE_MS) {
+    // 2026-12-04：过期不再直接作废——只要有人没投票，就降级为允许重启并记未响应者，
+    // 免得"某个会话挂了"把整次重启永久卡死。
+    const down = degradeIfStuck(state, now, isAlive);
+    if (down.degraded) return { state: down.state, nudge: false, degraded: true };
+    return { state: { ...state, phase: 'expired' }, nudge: false };
+  }
   if (now - at >= NUDGE_MS && !state.nudged) return { state: { ...state, nudged: true }, nudge: true };
   return { state, nudge: false };
 }
@@ -346,6 +422,12 @@ export function apply(ctx) {
    *   'turn' 也不是合法边界，所以 234 次成功投递 100% 落在 followup 上，一次 steer 都没有。
    */
   const relay = (toId, kind, body, senderId, mode = 'turn') => {
+    // 2026-12-05：恢复/重启类通知一律不投给 approver（用户明令）
+    if ((kind === 'notice' || kind === 'request') && skipRestartNotice(toId)) {
+      try { audit.noteNoticeSkipped(toId, kind); } catch {}
+      log('skip approver notice: ' + toId);
+      return { ok: true, skipped: 'approver' };
+    }
     let agents = null;
     try { agents = ctx.get ? ctx.get('agents') : undefined; } catch { agents = null; }
     const lookup = (id) => {
@@ -536,50 +618,12 @@ export function apply(ctx) {
     } catch (e) {
       log('busySessions: list() THREW :: ' + (e && e.message ? e.message : String(e)));
     }
-    // 2026-11-11：`running` 这个内存标记会变成僵尸（回合卡住就永远不落回 idle），
-    // 所以叠一层"15 分钟内有过写盘"才算真忙；取不到写盘时间就按不忙处理。
-    const STALL_LIMIT_MS = 15 * 60_000;
-    for (const s of items) {
-      if (!s) continue;
-      const id = String(s.sessionId);
-      const last = lastSessionWriteMs(id);
-      const fresh = last !== undefined && Date.now() - last <= STALL_LIMIT_MS;
-      if (s.running && fresh) union.add(id);
-      if (s.running && fresh && s.parentSessionId) union.add(String(s.parentSessionId));
-    }
-    // 兜底 1（最可靠）：按**会话文件的写入时间**判断是否在干活。
-    // 2026-10-31 实测：这台机器上 list() 恒为 0 项，导致"PicoMode (1) 正在运行"时
-    // 重启请求没把它列为目标、也就没征求它同意。会话只要在跑，磁盘上一定有近期写入，
-    // 这条与 sessionController 无关，90 秒内写过就算忙。
-    try {
-      const recent = sessionsRecentlyWritten(90 * 1000);
-      for (const id of recent) {
-        if (id === requester) continue;
-        union.add(id);
-      }
-      log('busySessions: 文件活跃会话 ' + recent.length + ' 个 → ' + recent.join(','));
-    } catch (e) {
-      log('busySessions: 扫描会话文件失败 :: ' + (e && e.message ? e.message : String(e)));
-    }
-    // 兜底 2：经 resolveAgent 唤醒过、且此刻仍持有 Agent 的会话。
-    //
-    // 2026-11-11 用户指出：**"加载在内存"不等于"有回合在跑"**。一个会话被唤醒过一次，
-    // agent 就会一直挂在注册表里（`agents.list()` 的注释原文就是 "All live agents"），
-    // 于是它永远被当成"忙"，每次重启都被拉去投票——用户实测 Worker_Pico_Max 明明空着也
-    // 收到重启请求、迟迟不表决，把重启卡死。
-    //
-    // 现在只有在 **15 分钟内有过进展**（会话文件写入）的前提下，才把"持有 agent"当作忙。
-    // 也就是说：真的动过才算数，光被加载过不算。
-    const WOKEN_TTL_MS = 10 * 60_000;
-    const STALL_MS = 15 * 60_000;
-    for (const [id, at] of woken) {
-      if (Date.now() - at > WOKEN_TTL_MS) { woken.delete(id); continue; }
-      if (id === requester) continue;
-      if (!hasAgent(id)) continue;
-      const last = lastSessionWriteMs(id);
-      // 取不到写入时间时保守处理：不算忙（宁可少通知，也不要把空转会话拉来投票）
-      if (last !== undefined && Date.now() - last <= STALL_MS) union.add(id);
-    }
+    // 2026-12-04 用户口径（比"加载进内存"更窄）：
+    //   投票范围 = 正在跑的会话（running=true）/ 有后台任务在跑 / 有子 agent 在跑。
+    // 已死的、只是被加载过的、以及刚写完文件但已空闲的，都**不计入未决、不阻塞重启**。
+    const picked = pickVoteTargets(items, requester, null, false);
+    for (const id of picked) union.add(id);
+    log('busySessions: running 会话 ' + picked.length + ' 个 → ' + picked.join(','));
     // 常驻审批岗：任何重启都必须经它投一票；但它**必须真实存在**，
     // 否则表决会一直卡在 collecting 直到过期（Rain 那台实测卡过两次，我们也卡过）。
     const ap = approvalSession();
@@ -696,8 +740,28 @@ export function apply(ctx) {
         }
         await new Promise((r) => setTimeout(r, 500));
       }
+      // 2026-12-04：不再"挂着等"——有会话投不了票就降级为允许重启，并记下未响应者。
       const s2 = readState();
       const voted = s2 ? Object.keys(s2.votes || {}).length : 0;
+      const down = degradeIfStuck(s2, Date.now(), (sid) => {
+        try {
+          const agents = ctx.get ? ctx.get('agents') : undefined;
+          return Boolean(agents && typeof agents.get === 'function' && agents.get(sid));
+        } catch { return false; }
+      });
+      if (down.degraded) {
+        writeState(down.state);
+        try {
+          audit.append({
+            at: down.state.approvedAt, kind: 'decision', by: 'auto:unresponsive',
+            outcome: 'approved', reason: 'vote timeout', targets: down.nonResponders,
+          });
+        } catch { /* 台账失败不影响重启 */ }
+        return {
+          ok: true, phase: 'approved', targets: st.targets, degraded: true, nonResponders: down.nonResponders,
+          text: '3 分钟内未收齐（' + voted + '/' + st.targets.length + '）⇒ 已降级为「允许重启」，未响应：' + down.nonResponders.join(', ') + '。调用 dsh_restart_commit 执行。',
+        };
+      }
       return { ok: true, phase: 'collecting', targets: st.targets, notified, text: '3 分钟内未收齐（' + voted + '/' + st.targets.length + '）。已转后台：5 分钟催未决者，10 分钟作废；用 dsh_restart_status 查看。' };
     },
   };
@@ -960,6 +1024,14 @@ export function apply(ctx) {
     });
   } catch (e) { log('inject commands failed: ' + (e && e.message)); }
 }
+
+
+
+
+
+
+
+
 
 
 

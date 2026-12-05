@@ -15,6 +15,30 @@ import * as meter from './lib/meter.js';
 export const name = '@local/dsh-token-meter';
 export const inject = { tools: { required: true }, llm: { required: false } };
 
+// ── 插件页配置（Config schema）─────────────────────────────────────────────
+// 工作区插件不在 dsh 的 node_modules 里，裸包名 @deepseek-ai/schemastery 解析不到，
+// 所以按 dsh 安装位置用绝对 file:// 动态导入；解析失败就退化成"没有 schema"（插件照常运行）。
+const __schema = await (async () => {
+  const appData = process.env.APPDATA || '';
+  if (!appData) return null;
+  const file = appData + '/npm/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/schemastery/lib/index.mjs';
+  try { return (await import('file:///' + file.replace(/\\/g, '/'))).default; } catch { return null; }
+})();
+export const Config = __schema ? __schema.object({
+  pricesFile: __schema.string().default('')
+    .description('价格表文件路径（顶层 {model:{in,out,cacheRead}}）。留空 = 只用内联价格。'),
+  prices: __schema.dict(__schema.object({
+    in: __schema.number().default(0),
+    out: __schema.number().default(0),
+    cacheRead: __schema.number().default(0),
+  })).default({})
+    .description('内联价格表（键是模型名）：与 pricesFile 合并，同名以内联为准。'),
+  logDir: __schema.string().default('')
+    .description('用量日志目录；相对路径按 $DSH_HOME 解析。留空 = debug_logs/token-meter。'),
+  calibrateProvider: __schema.string().default('hapiopen')
+    .description('meter_calibrate 默认走哪个 provider 路由。'),
+}) : undefined;
+
 const render = (v) => [{ type: 'text', text: typeof v?.text === 'string' ? v.text : JSON.stringify(v) }];
 const output = { schema: { type: 'object', additionalProperties: true }, render: (_a, v) => render(v) };
 

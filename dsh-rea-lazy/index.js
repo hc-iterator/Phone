@@ -15,6 +15,30 @@ import { randomUUID } from 'node:crypto';
 
 export const inject = ['tools'];
 
+// ── 插件页配置（Config schema）：镜像 DEFAULTS，键与默认值逐项一致 ──────────
+// 工作区插件不在 dsh 的 node_modules 里，裸包名 @deepseek-ai/schemastery 解析不到，
+// 所以按 dsh 安装位置用绝对 file:// 动态导入；解析失败就退化成"没有 schema"（插件照常运行）。
+const __schema = await (async () => {
+  const appData = process.env.APPDATA || '';
+  if (!appData) return null;
+  const file = appData + '/npm/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/schemastery/lib/index.mjs';
+  try { return (await import('file:///' + file.replace(/\\/g, '/'))).default; } catch { return null; }
+})();
+export const Config = __schema ? __schema.object({
+  idleMs: __schema.number().default(10 * 60 * 1000)
+    .description('多久没被调用就断开 MCP 连接（毫秒）。'),
+  maxAgeMs: __schema.number().default(60 * 60 * 1000)
+    .description('MCP 连接最长存活时间（毫秒），到点强制重连。'),
+  sweepMs: __schema.number().default(30 * 1000)
+    .description('后台扫描间隔（毫秒）：多久检查一次该回收哪些连接。'),
+  thirdPartyDir: __schema.string().default('')
+    .description('第三方 rea-agents 的解包目录；留空 = 用 npx 缓存里那份。'),
+  command: __schema.string().default('')
+    .description('自定义 MCP 启动命令；留空 = 自动找 rea-agents。'),
+  args: __schema.array(__schema.string()).default([])
+    .description('自定义启动命令的参数列表（command 非空时才生效）。'),
+}) : undefined;
+
 const HERE = fileURLToPath(new URL('.', import.meta.url));
 const GROUPS_PATH = new URL('./groups.json', import.meta.url);
 const GROUPS = JSON.parse(fs.readFileSync(GROUPS_PATH, 'utf8'));

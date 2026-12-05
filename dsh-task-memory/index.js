@@ -568,7 +568,7 @@ export function consumeExemption(record, { toolName, now = Date.now() }) {
   return record;
 }
 
-/** 当前会话还没用掉的豁免（含剩余秒数），给 task_list 用。 */
+/** 当前会话还没用掉的豁免（含剩余秒数），给 taskmem_list 用。 */
 export function liveExemptions(sessionId, now = Date.now()) {
   const out = [];
   for (const rec of EXEMPTIONS.values()) {
@@ -747,7 +747,7 @@ function buildTools(cfg, log) {
   };
 
   const defList = {
-    name: 'task_list',
+    name: 'taskmem_list',
     description: 'List the active task and recent closed cards with their one-line index, token estimate and pointer.',
     parameters: {
       type: 'object', additionalProperties: false,
@@ -782,7 +782,7 @@ function buildTools(cfg, log) {
     parameters: {
       type: 'object', additionalProperties: false,
       properties: {
-        id: { type: 'string', description: 'Task id from task_list or a tombstone line.' },
+        id: { type: 'string', description: 'Task id from taskmem_list or a tombstone line.' },
         rawLimit: { type: 'number', description: 'How many raw log entries to include, default 0, max 50.' },
       },
       required: ['id'],
@@ -877,7 +877,7 @@ export function apply(ctx, config) {
   for (const def of buildTools(cfg, log)) {
     ctx.effect(() => ctx.tools.register(def), `dsh-task-memory: ${def.name}`);
   }
-  log('tools registered: task_open, task_close, task_list, task_recall, task_pin');
+  log('tools registered: task_open, task_close, taskmem_list, task_recall, task_pin');
 
   // 过程原文 + 门控
   try {

@@ -2,8 +2,19 @@
   "name": "@local/dsh-session-gc",
   "version": "0.1.0",
   "private": true,
-  "description": "Garbage-collect empty draft sessions (header-only, no messages) into a recoverable trash directory",
+  "description": "把空的草稿会话（只有头部、没有消息）回收到可恢复的回收站目录。",
   "type": "module",
-  "exports": { ".": "./index.js", "./package.json": "./package.json" },
-  "files": ["index.js", "README.md"]
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
 }

@@ -43,3 +43,11 @@
 
 空草稿不是这个插件造的，是 Web GUI 在打开页面/重连时创建、且从不清掉的草稿会话。
 本插件只是**兜底清理**；要根治应在 GUI 侧（关闭时删除未使用的草稿，或干脆延迟创建）。
+
+## 安装
+
+```powershell
+plugin_manager install_bundle "C:\Users\Chen\Desktop\Pico\PicoPhone\dsh-plugins\dsh-session-gc"
+```
+
+装完**重启 DSH** 才生效（插件模块是进程级缓存）。也可以跑 `pwsh -File dsh-plugins\install.ps1 -Plugins dsh-session-gc` 一次装好 junction 与挂载行。

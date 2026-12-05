@@ -26,6 +26,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { zstdDecompressSync } from 'node:zlib';
+import { AckLedger, FIXED_ACK_PROMPT, shouldTrackAck, canStopTask } from './lib/ack.js';
 
 export const name = '@local/dsh-agent-bus';
 /*
@@ -396,22 +397,20 @@ export function resolveBroadcastTargets(liveIds, rawTargets, { sender = '', incl
 }
 
 
-export function apply(ctx) {
+export function apply(ctx, config = {}) {
   ensureDir();
+  /** 轮末 ack 台账（默认 ackEnforce=false：只记账、不唤醒） */
+  const ack = new AckLedger(config);
 
   /**
    * V1.3 自动转发链：A→B 的待回话记录、B 的输出回流、阻断判定。
-   *
-   * 每条链一条记录：谁发的、发给谁、hop 几跳、A 是否声明等待、B 是否声明期待回话。
-   * 判定全部交给 AutoRelayChain（纯逻辑，已单测），这里只做"I/O + 事件挂接"。
+   * （2026-12-04 误删过一次 —— 见下方 keepalive 迁移记录，恢复这三行。）
    */
   const chain = new AutoRelayChain();
   /** 每个会话最近一轮里调用过的工具名，用来判断"它已经自己回话了"。 */
   const turnTools = new Map();
   /** 指令等待者：token -> resolve(tally)。 */
   const instructionWaiters = new Map();
-
-  /** 当前有没有回合在跑（阻断用）。取不到就当作"没有"，宁可少发也不多发。 */
   const isRunning = (sessionId) => {
     try {
       const agents = ctx.get ? ctx.get('agents') : undefined;
@@ -525,7 +524,10 @@ export function apply(ctx) {
             audit({ ev: 'auto-forward', from: id, to: decision.to, hop: decision.hop, ok: true, body: decision.text });
             return;
           }
-          if (type === 'turn/end') { trace('turn-end'); onTurnEnded(id); }
+          if (type === 'turn/end') {
+            trace('turn-end');
+            onTurnEnded(id);
+          }
         } catch (e) {
           // 观察者不能把会话弄坏，但也不能悄悄吞掉：自动转发失败必须留痕，否则"没收到回话"
           // 这个现象就查无实据。写入审计（不抛），运行时只多一行。
@@ -757,9 +759,30 @@ export function apply(ctx) {
     },
   };
 
+  /**
+   * report_ack（A 步）：轮末上报接口。
+   * 零参数、零文字：只把"本回合已上报"记进内存表，供轮末判定消账。
+   * 设计要点（用户原话）："这个接口不写文字，只记录「本回合已上报」"——所以
+   * 返回值只有一行「已记账」，不转发、不进收件箱、不产生任何正文。
+   */
+  const defReportAck = {
+    name: 'report_ack',
+    description: 'Report that you are stopping (zero arguments). Use it when a turn ends without calling agent_send/cmd_reply: it records the report and sends nothing. The manager-side ack enforcer only wakes a worker that stops silently.',
+    parameters: { type: 'object', additionalProperties: false, properties: {} },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render: (_a, v) => [{ type: 'text', text: typeof v?.text === 'string' ? v.text : JSON.stringify(v) }],
+    },
+    async execute(_args, exec) {
+      const actor = String((exec && exec.agent && exec.agent.id) || '');
+      if (!actor) return { ok: false, text: '拿不到调用者会话 id，拒绝执行' };
+      const r = ack.noteAck(actor);
+      return { ok: true, duplicate: r.duplicate, sessionId: actor, text: '已记账' };
+    },
+  };
+
   const defSessions = {
-    name: 'agent_sessions',
-    description:
+    name: 'agent_sessions',    description:
       'List conversations (sessions) with title, session id and workspace. Read-only. ' +
       'Includes sessions that are not currently running, newest first. ' +
       '`*` marks a session that has a turn in flight right now (not merely one that was ever woken). ' +
@@ -943,6 +966,8 @@ export function apply(ctx) {
           continue;
         }
         const sent = await deliverWithWake(item.sessionId, envelope, sender, mode);
+        // B 步：发给某 Worker 成功 ⇒ 记 pendingAck，等它下一回合 report_ack 消账
+
         audit({
           ev: 'send', id: randomUUID(), from: sender, to: item.sessionId, kind, hop: 0,
           ok: sent.ok, error: sent.error ?? null, via: sent.via ?? null, body: text, broadcastGroup: group,
@@ -1050,7 +1075,7 @@ export function apply(ctx) {
         const token = chain.open({ from: sender, to: item.sessionId, hop: 0, expectsReply, waiting });
         const envelope = `【指令】from ${sender}${expectsReply ? '（期待回话）' : '（无需回话）'}\n${text}`;
         const sent = await deliverWithWake(item.sessionId, envelope, sender, 'steer');
-        if (sent.ok) chain.markPushed(token); else chain.settle(token);
+        if (sent.ok) { chain.markPushed(token); } else chain.settle(token);
         delivery.push({ target: item.sessionId, ok: sent.ok, via: sent.ok ? sent.via : null, error: sent.ok ? null : sent.error, token });
         audit({
           ev: 'command', id, from: sender, to: item.sessionId, ok: sent.ok,
@@ -1184,6 +1209,7 @@ export function apply(ctx) {
   ctx.effect(() => ctx.tools.register(defBroadcast), 'dsh-agent-bus: agent_broadcast');
   ctx.effect(() => ctx.tools.register(defInbox), 'dsh-agent-bus: agent_inbox');
   ctx.effect(() => ctx.tools.register(defSessions), 'dsh-agent-bus: agent_sessions');
+  ctx.effect(() => ctx.tools.register(defReportAck), 'dsh-agent-bus: report_ack');
   ctx.effect(() => ctx.tools.register(defCommandSend), 'dsh-agent-bus: 指令发送');
   ctx.effect(() => ctx.tools.register(defCommandReply), 'dsh-agent-bus: 指令回复');
   // 指令回复时把结果计数给等待者（没有等待者就只是审计，不影响投递）。
@@ -1386,3 +1412,13 @@ function senderOf(exec) {
   try { if (exec?.sessionId) return String(exec.sessionId); } catch {}
   return 'unknown';
 }
+
+
+
+
+
+
+
+
+
+

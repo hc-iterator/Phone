@@ -70,5 +70,6 @@ ok('10 读窗口过滤', Array.isArray(old));
 fs.appendFileSync(audit.auditFile(), '{bad json}\n', 'utf8');
 ok('11 坏行不崩', Array.isArray(audit.read(1)));
 
-console.log(`\n合计 ${pass} 通过 / ${fail} 失败；审计文件 ${audit.auditFile()}`);
-process.exit(fail === 0 ? 0 : 1);
+const total = pass + fail;
+console.log(`\nRESULT: ${pass}/${total} passed`);
+process.exit(pass === total ? 0 : 1);

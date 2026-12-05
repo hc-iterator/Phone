@@ -32,3 +32,11 @@ DSH 每条 `assistant/message` 都带 `usage`：
 - 按 `(mtime, size)` 记住已索引文件，只重解变动的；
 - 查 `today` 时只碰今天改过的文件，一般 1 秒内；
 - 第一次查 `all` 需要全量走一遍（769 个会话约 10 分钟），建议先跑 `usage_reindex`。
+
+## 安装
+
+```powershell
+plugin_manager install_bundle "C:\Users\Chen\Desktop\Pico\PicoPhone\dsh-plugins\dsh-account"
+```
+
+装完**重启 DSH** 才生效（插件模块是进程级缓存）。也可以跑 `pwsh -File dsh-plugins\install.ps1 -Plugins dsh-account` 一次装好 junction 与挂载行。

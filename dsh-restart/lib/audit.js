@@ -177,3 +177,9 @@ export function reasonLine(result) {
   if (result.reason === 'first-boot') return '重启原因：首次启动（无上次快照）';
   return '重启原因：未知（无配置变化，也无工具调用标记）';
 }
+/**
+ * 2026-12-05：恢复/重启类通知被跳过（approver）时留一条痕，便于以后核对。
+ */
+export function noteNoticeSkipped(sessionId, kind = 'notice') {
+  append({ kind: 'notice-skipped', at: new Date().toISOString(), sessionId: String(sessionId || ''), reason: `已跳过 approver：${sessionId}`, targetKind: kind });
+}

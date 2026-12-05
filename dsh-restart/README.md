@@ -37,3 +37,10 @@
 6. **重载 = 重启进程**：ESM 模块无法在进程内卸载，`plugin_manager` 的 enable/disable 只是重新挂载**同一份缓存**；改插件代码必须重启 DSH。
 7. **通知目标**：用户要的是"告诉操作的 Agent"，不是发微信 ⇒ 用 `sessionController.prompt({requestId, sessionId, mode:'queue', content:[{type:'text',text}]}, signal)` 推进调用工具的会话；会话 id 取 `exec.agent.id`（不是猜目录名）。
 
+## 安装
+
+```powershell
+plugin_manager install_bundle "C:\Users\Chen\Desktop\Pico\PicoPhone\dsh-plugins\dsh-restart"
+```
+
+装完**重启 DSH** 才生效（插件模块是进程级缓存）。也可以跑 `pwsh -File dsh-plugins\install.ps1 -Plugins dsh-restart` 一次装好 junction 与挂载行。

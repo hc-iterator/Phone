@@ -57,6 +57,32 @@ const LOG_TAG = '[dsh-auto-compact]';
 
 export const name = 'dsh-auto-compact';
 
+// ── 插件页配置（Config schema）：镜像 readSettings()，键与默认值逐项一致 ──────
+// 工作区插件不在 dsh 的 node_modules 里，裸包名 @deepseek-ai/schemastery 解析不到，
+// 所以按 dsh 安装位置用绝对 file:// 动态导入；解析失败就退化成"没有 schema"（插件照常运行）。
+const __schema = await (async () => {
+  const appData = process.env.APPDATA || '';
+  if (!appData) return null;
+  const file = appData + '/npm/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/schemastery/lib/index.mjs';
+  try { return (await import('file:///' + file.replace(/\\/g, '/'))).default; } catch { return null; }
+})();
+export const Config = __schema ? __schema.object({
+  enabled: __schema.boolean().default(true)
+    .description('总开关：关掉后完全不压，也不写日志。'),
+  dryRun: __schema.boolean().default(false)
+    .description('预演模式：只判断该不该压、照常写日志，不真的压缩。'),
+  includeSubagents: __schema.boolean().default(false)
+    .description('是否连子会话一起压；默认只压主会话。'),
+  minIntervalMinutes: __schema.number().default(DEFAULT_MIN_INTERVAL_MINUTES)
+    .description('两次压缩之间的最小间隔（分钟），防止连续压。'),
+  logFile: __schema.string().default(DEFAULT_LOG_FILE)
+    .description('调试日志文件；默认落在 %TEMP% 下的 dsh-auto-compact.log。'),
+  ledgerFile: __schema.string().default(DEFAULT_LEDGER_FILE)
+    .description('持久台账（JSONL）：每次真压都追加一行，不随 %TEMP% 被清。'),
+  settleDelayMs: __schema.number().default(20)
+    .description('空闲之后再等多少毫秒才判定，让 turn/end 先落进会话日志。'),
+}) : undefined;
+
 /** 把 config 洗成一组安全值：写错一律回落默认，绝不因为配置崩掉。 */
 function readSettings(raw) {
   const config = raw !== null && typeof raw === 'object' ? raw : {};

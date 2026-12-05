@@ -2,7 +2,7 @@
   "name": "@local/dsh-gui",
   "version": "0.1.0",
   "private": true,
-  "description": "Graphical / screen-operation capabilities: window list, per-window capture, magnifier, virtual display, UIA, CDP, click, verified actions",
+  "description": "图形化与屏幕操作能力：窗口列表、单窗口截图、放大镜、虚拟显示器、UIA、CDP、点击，以及可验证的动作。",
   "type": "module",
   "exports": {
     ".": "./index.js",
@@ -11,5 +11,10 @@
   "files": [
     "index.js",
     "README.md"
-  ]
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
 }

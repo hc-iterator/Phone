@@ -52,6 +52,26 @@ export function verifyQuote(token) {
   } catch { return { ok: false }; }
 }
 
+/**
+ * 2026-12-04 用户实测修正：quote 只用于一类请求 —— 「引用用户原话」性质。
+ * 判据（任一成立）：
+ *   · 工具名里含 quote（如 user_quote / quote_ask / quote_verify）
+ *   · 请求文本里带 quote:<hex> 或"引用/原话"字样
+ * 沙箱 / 文件 / 网络 / 进程类越界**不再要求 quote**，直接转 approver。
+ */
+export function needsQuote(tool = '', text = '') {
+  const t = String(tool || '').toLowerCase();
+  if (t.includes('quote')) return true;
+  const s = String(text || '');
+  if (/\bquote:\s*[0-9a-fA-F]{2}\b/.test(s)) return true;
+  if (/引用用户原话|用户原话|引用一句/.test(s)) return true;
+  return false;
+}
+
+/** 待批 / 被拒台账文件（供人查） */
+export function pendingFile() {
+  return path.join(DSH_HOME, 'approval-router', 'pending.jsonl');
+}
 export function apply(ctx, config = {}) {
   const approver = String(config.approverSession || DEFAULT_APPROVER);
   const manager = String(config.managerSession || DEFAULT_MANAGER);
@@ -59,6 +79,38 @@ export function apply(ctx, config = {}) {
 
   if (!(ctx.get && ctx.get('settings'))) log('inject 缺失: settings，已降级（身份只读文件，缺文件按 worker）');
 
+  /** 推一条极短通知给某个会话（同步、尽力而为） */
+  function notifySession(sid, text, requester = '') {
+    try {
+      const agents = ctx.get ? ctx.get('agents') : undefined;
+      const agent = agents && typeof agents.get === 'function' ? agents.get(sid) : undefined;
+      if (!agent || typeof agent.followup !== 'function') return false;
+      agent.followup({
+        id: `m_${Date.now().toString(36)}_${sid}`,
+        role: 'user',
+        content: [{ type: 'text', text }],
+        source: { kind: 'agent-message', form: 'relay', senderSessionId: requester },
+      });
+      return true;
+    } catch { return false; }
+  }
+
+  /**
+   * 拒绝必须有人知道（2026-12-04 用户要求）：
+   *   ① 写一行到 %DSH_HOME%\approval-router\pending.jsonl（供人查、只追加）；
+   *   ② 给 approver 发极短通知；发不出去（不在线）→ 回落给 manager。
+   */
+  function rejectWithNotice(rec) {
+    const entry = { at: new Date().toISOString(), outcome: 'rejected', ...rec };
+    try {
+      fs.mkdirSync(path.dirname(pendingFile()), { recursive: true });
+      fs.appendFileSync(pendingFile(), `${JSON.stringify(entry)}\n`, 'utf8');
+    } catch (e) { log('写 pending.jsonl 失败: ' + (e && e.message)); }
+    const line = `${rec.requester} 申请 ${rec.tool || rec.target || '(未知工具)'} 被拒：${rec.reason}`.slice(0, 120);
+    const okApprover = notifySession(approver, line, rec.requester);
+    if (!okApprover) notifySession(manager, line, rec.requester);
+    audit({ ...rec, notified: okApprover ? 'approver' : 'manager', ms: 0 });
+  }
   const pending = new Map();
 
   function waitDecision(id, rec, startedAt) {
@@ -86,15 +138,20 @@ export function apply(ctx, config = {}) {
       return 'allowed-once';
     }
 
+    // 只有「引用用户原话」这类才要 quote；沙箱/文件/网络类越界直接转 approver
     const quote = extractQuote(text);
-    if (!quote) {
-      audit({ id: '', requester, identity, tool, target, quote: '', verifier: 'missing', approver, decidedBy: '', vetoedBy: '', outcome: 'rejected', reason: 'no-quote', ms: Date.now() - started });
-      return 'rejected';
-    }
-    const v = verifyQuote(quote);
-    if (!v.ok) {
-      audit({ id: '', requester, identity, tool, target, quote, verifier: 'missing', approver, decidedBy: '', vetoedBy: '', outcome: 'rejected', reason: 'quote-invalid', ms: Date.now() - started });
-      return 'rejected';
+    if (needsQuote(tool, text)) {
+      if (!quote) {
+        const rec0 = { id: '', requester, identity, tool, target, quote: '', verifier: 'missing', approver, decidedBy: '', vetoedBy: '', outcome: 'rejected', reason: 'no-quote' };
+        rejectWithNotice(rec0);
+        return 'rejected';
+      }
+      const v = verifyQuote(quote);
+      if (!v.ok) {
+        const rec1 = { id: '', requester, identity, tool, target, quote, verifier: 'missing', approver, decidedBy: '', vetoedBy: '', outcome: 'rejected', reason: 'quote-invalid' };
+        rejectWithNotice(rec1);
+        return 'rejected';
+      }
     }
 
     const id = `ar_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
@@ -118,6 +175,28 @@ export function apply(ctx, config = {}) {
   }, { global: true, prepend: true }), 'dsh-approval-router: waterfall');
   log('已接管 approval/request 瀑布');
 
+  const defPendingList = {
+    name: 'approval_pending',
+    description: 'List approval requests still waiting for a decision (approver/manager only). Read-only.',
+    parameters: { type: 'object', additionalProperties: false, properties: {} },
+    output: { schema: { type: 'object', additionalProperties: true }, render: (_a, v) => [{ type: 'text', text: String(v?.text ?? '') }] },
+    async execute(args, exec) {
+      const actor = String((exec && exec.agent && exec.agent.id) || '');
+      const who = identityOf(actor);
+      // 配置里的 approver 本身就视为审批员（settings 文件缺失时 identityOf 可能只读到 worker）
+      const isConfiguredApprover = actor && actor === approver;
+      if (who !== 'approver' && who !== 'manager' && !isConfiguredApprover) return { ok: false, text: '无权限：只有审批员/管理员能看待批列表' };
+      const rows = [...pending.entries()].map(([id, p]) => ({
+        id, requester: p.rec.requester, tool: p.rec.tool, target: p.rec.target,
+        waitedMs: Date.now() - p.startedAt,
+      }));
+      return {
+        ok: true, count: rows.length, pending: rows,
+        text: rows.length === 0 ? '（当前没有待批请求）'
+          : rows.map((r) => `${r.id}  ${r.requester}  ${r.tool || '(无工具)'}  已等 ${Math.round(r.waitedMs / 1000)}s`).join('\n'),
+      };
+    },
+  };
   const decide = {
     name: 'approval_decide',
     description: 'Approve or deny one pending approval request (approver only).',
@@ -125,7 +204,8 @@ export function apply(ctx, config = {}) {
     output: { schema: { type: 'object', additionalProperties: true }, render: (_a, v) => [{ type: 'text', text: (v && v.text) || JSON.stringify(v) }] },
     async execute(args, exec) {
       const actor = String((exec && exec.agent && exec.agent.id) || '');
-      if (identityOf(actor) !== 'approver') return { ok: false, text: '无权限：只有审批员（identity=approver）能裁决' };
+      // 配置里的 approver 视为审批员（settings 文件缺失时 identityOf 会退化成 worker）
+      if (identityOf(actor) !== 'approver' && actor !== approver) return { ok: false, text: '无权限：只有审批员（identity=approver）能裁决' };
       const p = pending.get(String(args.id || ''));
       if (!p) return { ok: false, text: `没有这个待批请求：${args.id}` };
       pending.delete(String(args.id));
@@ -157,6 +237,12 @@ export function apply(ctx, config = {}) {
 
   ctx.effect(() => ctx.tools.register(decide), 'dsh-approval-router: approval_decide');
   ctx.effect(() => ctx.tools.register(veto), 'dsh-approval-router: approval_veto');
+  ctx.effect(() => ctx.tools.register(defPendingList), 'dsh-approval-router: approval_pending');
 }
 
 export const _test = { extractQuote, verifyQuote, identityOf };
+
+
+
+
+

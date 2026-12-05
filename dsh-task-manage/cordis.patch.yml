@@ -1,0 +1,9 @@
+- insert:
+    - id: dsh-task-manage
+      name: '@local/dsh-task-manage'
+      config:
+        # 任务维持（2026-12-04 用户定）：默认**开**。
+        # 任务进行中且已指派 members ⇒ 每 20 秒把停手的 Worker 唤醒一次，
+        # 直到它推进状态 / 留言 / report_ack；暂停、完成、task_stop 会立即冻结并清账。
+        keepAlive: true
+        maxRetries: 10

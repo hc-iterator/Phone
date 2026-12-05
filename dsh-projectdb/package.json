@@ -2,8 +2,19 @@
   "name": "@local/dsh-projectdb",
   "version": "0.1.0",
   "private": true,
-  "description": "Project fact database (KV + history + soft delete + concurrency-safe). Replaces reading dozens of docs.",
+  "description": "项目事实数据库：键值存储 + 历史版本 + 软删除 + 并发安全，省得去翻几十份文档。",
   "type": "module",
-  "exports": { ".": "./index.js", "./package.json": "./package.json" },
-  "files": ["index.js", "README.md"]
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
 }

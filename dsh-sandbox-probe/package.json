@@ -2,7 +2,7 @@
   "name": "dsh-sandbox-probe",
   "version": "1.0.0",
   "private": true,
-  "description": "Temporary diagnostic: run one command through ctx.shell with an explicit sandbox policy.",
+  "description": "临时诊断用：在显式指定的沙箱策略下，通过 ctx.shell 跑一条命令。",
   "type": "module",
   "exports": {
     ".": "./probe-v2.js",

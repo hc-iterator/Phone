@@ -1,0 +1,3 @@
+- insert:
+    - id: dsh-auto-compact
+      name: '@local/dsh-auto-compact'

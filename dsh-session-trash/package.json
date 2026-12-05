@@ -2,6 +2,7 @@
   "name": "@local/dsh-session-trash",
   "version": "1.0.0",
   "private": true,
+  "description": "会话回收站：已删除的会话可还原，超过保留期自动清除。",
   "type": "module",
   "exports": {
     ".": "./index.js",

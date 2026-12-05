@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Route official approval/request decisions to sessions that hold an approver identity; fail-closed on timeout.",
+  "description": "把官方的审批请求只转给持有审批员身份（approver）的会话；超时一律按拒绝处理。",
   "exports": {
     ".": "./index.js",
     "./package.json": "./package.json"
@@ -21,6 +21,6 @@
   },
   "meta": {
     "title": "DSH Approval Router",
-    "description": "把官方 approval/request 按会话身份路由：有审批权自己放行，没有就转给审批员，超时拒绝。"
+    "description": "把官方的审批请求只转给持有审批员身份（approver）的会话；超时一律按拒绝处理。"
   }
 }

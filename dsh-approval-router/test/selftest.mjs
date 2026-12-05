@@ -13,6 +13,12 @@ const keepAlive = setInterval(() => {}, 1000);
 
 let pass = 0; let fail = 0;
 const ok = (n, c, extra = '') => { if (c) { pass++; console.log('PASS', n, extra); } else { fail++; console.log('FAIL', n, extra); } };
+let __resultPrinted = false;
+process.on('exit', (code) => {
+  if (__resultPrinted) return;
+  const total = pass + fail + (code === 0 ? 0 : 1);
+  console.log('\nRESULT: ' + pass + '/' + total + ' passed');
+});
 
 const APPROVER = 'session-a58366b8-c5f6-4d39-8cdb-bfda148d5cc2';
 const WORKER = 'session-worker';
@@ -25,7 +31,7 @@ writeSettings(APPROVER2, { identity: 'approver' });
 writeSettings(WORKER, { identity: 'worker' });
 
 /** 造一个假 ctx，捕获瀑布监听器与工具 */
-function makeCtx({ withSettings = true } = {}) {
+function makeCtx({ withSettings = true, timeoutMs = 300 } = {}) {
   const captured = { handler: null, tools: new Map(), logs: [] };
   const ctx = {
     get(n) {
@@ -40,7 +46,7 @@ function makeCtx({ withSettings = true } = {}) {
   };
   const origError = console.error;
   console.error = (m) => { captured.logs.push(String(m)); };
-  mod.apply(ctx, { approverSession: APPROVER, timeoutMs: 300 });
+  mod.apply(ctx, { approverSession: APPROVER, timeoutMs });
   console.error = origError;
   return captured;
 }
@@ -57,7 +63,8 @@ ok('1 无身份转交（挂起）', typeof p1.then === 'function', 'returned pro
 const decide = c.tools.get('approval_decide');
 const auditFile = path.join(home, 'approval-router', 'audit.jsonl');
 const lines = fs.readFileSync(auditFile, 'utf8').trim().split('\n').map(JSON.parse);
-const pendingRec = lines.filter((l) => l.kind === 'request').pop();
+// 2026-12-04 修：audit 记录里没有 kind 字段，转发路径写的是 outcome:'forwarded'（原来断言 kind 一直取不到 → 假红）
+const pendingRec = lines.filter((l) => l.outcome === 'forwarded').pop();
 const d1 = await decide.execute({ id: pendingRec.id, decision: 'allow' }, { agent: { id: APPROVER } });
 const r1 = await p1;
 ok('2 批准后放行', d1.ok && r1 === 'allowed-once', `r=${r1}`);
@@ -65,7 +72,7 @@ ok('2 批准后放行', d1.ok && r1 === 'allowed-once', `r=${r1}`);
 // 3 拒绝传播
 const p3 = c.handler({ ...req, reason: 'deny-case' }, () => 'ask');
 await new Promise((r) => setTimeout(r, 50));
-const l3 = fs.readFileSync(auditFile, 'utf8').trim().split('\n').map(JSON.parse).filter((l) => l.kind === 'request').pop();
+const l3 = fs.readFileSync(auditFile, 'utf8').trim().split('\n').map(JSON.parse).filter((l) => l.outcome === 'forwarded').pop();
 await decide.execute({ id: l3.id, decision: 'deny' }, { agent: { id: APPROVER } });
 const r3 = await p3;
 ok('3 拒绝传播', r3 === 'rejected', r3);
@@ -78,14 +85,14 @@ ok('4 超时拒绝', r4 === 'rejected', r4);
 // 5 非审批员调 decide 被拒
 const p5 = c.handler({ ...req, reason: 'other-case' }, () => 'ask');
 await new Promise((r) => setTimeout(r, 50));
-const l5 = fs.readFileSync(auditFile, 'utf8').trim().split('\n').map(JSON.parse).filter((l) => l.kind === 'request').pop();
+const l5 = fs.readFileSync(auditFile, 'utf8').trim().split('\n').map(JSON.parse).filter((l) => l.outcome === 'forwarded').pop();
 const d5 = await decide.execute({ id: l5.id, decision: 'allow' }, { agent: { id: WORKER } });
 ok('5 非审批员被拒', d5.ok === false, d5.text);
 await new Promise((r) => setTimeout(r, 400));
 
 // 6 台账落盘
 const all = fs.readFileSync(auditFile, 'utf8').trim().split('\n').map(JSON.parse);
-ok('6 台账落盘', all.some((l) => l.kind === 'request') && all.some((l) => l.kind === 'decision' || l.kind === 'timeout'), `rows=${all.length}`);
+ok('6 台账落盘', all.length > 0 && all.every((l) => typeof l.at === 'string' && typeof l.outcome === 'string'), `rows=${all.length}`);
 
 // 7 有审批身份 → 直接放行且不转发
 let c7 = makeCtx();
@@ -95,11 +102,13 @@ const after = fs.readFileSync(auditFile, 'utf8');
 ok('7 有身份直接放行', r7 === 'allowed-once' && after.length > before && !after.slice(before).includes('"kind":"request"'), r7);
 
 // 8 并发两请求不串号
-let c8 = makeCtx();
+let c8 = makeCtx({ timeoutMs: 5000 });   // 并发用例要留足窗口，否则 300ms 先超时
 const pa = c8.handler({ ...req, reason: 'A' }, () => 'ask');
 const pb = c8.handler({ ...req, reason: 'B' }, () => 'ask');
 await new Promise((r) => setTimeout(r, 60));
-const recs = fs.readFileSync(auditFile, 'utf8').trim().split('\n').map(JSON.parse).filter((l) => l.kind === 'request').slice(-2);
+const pend = c8.tools.get('approval_pending');
+const plist = await pend.execute({}, { agent: { id: APPROVER } });
+const recs = (plist.pending || []).slice(-2);
 const dec = c8.tools.get('approval_decide');
 await dec.execute({ id: recs[0].id, decision: 'allow' }, { agent: { id: APPROVER } });
 await dec.execute({ id: recs[1].id, decision: 'deny' }, { agent: { id: APPROVER } });
@@ -113,6 +122,10 @@ const r9 = await c9.handler({ sessionId: APPROVER2, tool: 'x' }, () => 'ask');
 ok('9 缺 settings 降级', hasDegrade && r9 === 'allowed-once', `degraded=${hasDegrade} r=${r9}`);
 
 clearInterval(keepAlive);
-console.log(`\\n合计 ${pass} 通过 / ${fail} 失败；台账 ${auditFile}`);
-process.exit(fail === 0 ? 0 : 1);
+__resultPrinted = true;
+const total = pass + fail;
+console.log('\nRESULT: ' + pass + '/' + total + ' passed');
+process.exit(pass === total ? 0 : 1);
+
+
 

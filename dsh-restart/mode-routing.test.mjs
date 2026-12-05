@@ -182,5 +182,7 @@ console.log('[4] 静态检查：投递点的 mode 是否显式且正确');
   check("冷唤起分支 deliver(a, 'wake', mode) 带 mode", /deliver\(a, 'wake', mode\)/.test(src));
 }
 
+const total = pass + fail;
 console.log('\n' + (fail === 0 ? 'SMOKE-OK' : 'SMOKE-FAIL') + '  pass=' + pass + ' fail=' + fail);
-process.exit(fail === 0 ? 0 : 1);
+console.log(`RESULT: ${pass}/${total} passed`);
+process.exit(pass === total ? 0 : 1);

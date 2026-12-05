@@ -1,0 +1,3 @@
+- insert:
+    - id: dsh-blank-reaper
+      name: '@local/dsh-blank-reaper'

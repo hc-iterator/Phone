@@ -49,3 +49,11 @@ node selftest.mjs [sessionId]
 
 - 只认**当前磁盘上的会话日志**；会话被清理后，旧 token 复核会失败（这是对的——证据没了就不该再作数）。
 - 跨工作区取证需要传 `sessionId`，库会在所有 workspace 目录下找它。
+
+## 安装
+
+```powershell
+plugin_manager install_bundle "C:\Users\Chen\Desktop\Pico\PicoPhone\dsh-plugins\dsh-user-quote"
+```
+
+装完**重启 DSH** 才生效（插件模块是进程级缓存）。也可以跑 `pwsh -File dsh-plugins\install.ps1 -Plugins dsh-user-quote` 一次装好 junction 与挂载行。
