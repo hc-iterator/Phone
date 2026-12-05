@@ -100,8 +100,13 @@
             config:
               - id: tool-subagent-control
                 name: '@deepseek-ai/dsh-tool-subagent-control'
-              - id: tool-subagent-list-agents
-                name: '@deepseek-ai/dsh-tool-subagent-control/list-agents'
+              # 2026-12-05：DSH 0.2.2 把 list-agents 并进了主包
+              #   （dsh-tool-subagent-control/lib/index.js 里的 lib/types/list-agents.js，
+              #    工具名从 list-agents 改为 list_agents），
+              #   同时移除了 './list-agents' 子路径导出。
+              # 保留这条会让模块解析失败，导致整个 preset-pico 挂载失败
+              # ——症状是「所有 Pico 全能模式会话不可用」（standard/ptc 正常）。
+              # 能力仍在：主包 entry（tool-subagent-control）已经提供 list_agents。
               - id: tool-subagent
                 name: '@deepseek-ai/dsh-tool-subagent'
                 config:
