@@ -552,12 +552,18 @@ export function apply(ctx, config = {}) {
 
   const defManage = {
     name: 'task_manage',
-    description: 'Manage task cards: list/find/create/state/stop/cancel. Locate by name, never by id.',
+    description: 'Manage task cards: list/find/create/state/stop/cancel. Locate by name, never by id. 任务定位参数统一为 name；task 仅为兼容别名。',
     parameters: {
       type: 'object', additionalProperties: false,
       properties: {
-        action: { type: 'string', enum: ['list', 'find', 'create', 'update', 'state', 'status', 'stop', 'cancel', 'rename'], description: '要执行的动作（update/status 是旧名别名）' },
+        action: { type: 'string', enum: ['list', 'find', 'create', 'update', 'state', 'status', 'stop', 'cancel', 'rename', 'budget'], description: '要执行的动作（update/status 是旧名别名）' },
         new_name: { type: 'string', description: 'rename：新名（1–20 字，同一 owner 下不得重名）' },
+        token: { type: 'number', description: 'budget：token 上限' },
+        money: { type: 'number', description: 'budget：金额上限（元）' },
+        time: { type: 'number', description: 'budget：时长上限（秒）' },
+        warnAt: { type: 'number', description: 'budget：预警比例，默认 0.8' },
+        onExceed: { type: 'string', enum: ['warn', 'stop', 'close'], description: 'budget：超额动作' },
+        reset: { type: 'boolean', description: 'budget：显式清零已消耗（也会进 history）' },
         name: { type: 'string', description: '任务名（state/stop/cancel 必填；find 可作关键词）' },
         keyword: { type: 'string', description: 'find：名称或目标关键词' },
         category: { type: 'string', description: 'find：分类过滤' },
@@ -640,6 +646,101 @@ export function apply(ctx, config = {}) {
           text: `已改名：${oldName} → ${newName}（旧名 30 天内仍可解析）`,
         };
       }
+      if (action === 'budget') {
+        // 2026-12-05：补 budget（简表 §1 末条）。只 PM/Approver；改必带 reason；used 单调不减。
+        const reason = String((args && args.reason) || '').trim();
+        if (!reason) return { ok: false, code: 'reason_required', text: '改预算必须带 reason（≤100 字）' };
+        if (reason.length > 100) return { ok: false, code: 'reason_too_long', text: 'reason 最多 100 字' };
+
+        const now = Date.now();
+        const RESERVE = { token: 10_000_000, money: 0.5, time: 300 };
+        const DIMS = ['token', 'money', 'time'];
+
+        // 老数据熔断键是 fuse{time,money,token}，这里做一次兼容读取，不覆盖原值
+        const mk = (limit) => ({ limit: typeof limit === 'number' ? limit : null, used: 0, warnAt: 0.8, warned: false });
+        const b = task.budget && typeof task.budget === 'object' ? JSON.parse(JSON.stringify(task.budget)) : {
+          token: mk(Number((task.fuse || {}).token)),
+          money: mk(Number((task.fuse || {}).money)),
+          time: mk(Number((task.fuse || {}).time)),
+          onExceed: 'stop', priceVersion: 'migrated#no-baseline', history: [],
+        };
+        if (!Array.isArray(b.history)) b.history = [];
+
+        const from = {};
+        for (const d of DIMS) from[d] = { limit: b[d] && b[d].limit, used: (b[d] && b[d].used) || 0 };
+
+        const reset = args.reset === true;
+        const events = [];
+        const lowered = [];
+
+        for (const d of DIMS) {
+          const raw = args[d];
+          if (raw === undefined || raw === null) continue;
+          const val = Number(raw);
+          if (!Number.isFinite(val) || val < 0) return { ok: false, code: 'bad_limit', text: `${d} 必须是非负数` };
+          const old = b[d] && b[d].limit;
+          if (typeof old === 'number' && val < old) lowered.push(d);
+          if (!b[d]) b[d] = mk(val);
+          b[d].limit = val;
+        }
+
+        // ④ 降阈值必须留收尾余量：任何一维不足 reserve 都拒绝（按最接近上限的那项判断）
+        for (const d of lowered) {
+          const used = Number((b[d] && b[d].used) || 0);
+          const slack = Number(b[d].limit) - used;
+          if (slack < RESERVE[d]) {
+            return {
+              ok: false, code: 'insufficient_reserve', need: `${d} 至少还需 ${RESERVE[d]}（当前余量 ${slack}）`,
+              text: `拒绝下调 ${d}：留不出收尾余量（需 ${RESERVE[d]}，现有 ${slack}）`,
+            };
+          }
+        }
+
+        // ⑤ 降阈值导致立即超额：先产预警事件，再按 onExceed 执行（不搞突袭）
+        for (const d of DIMS) {
+          const dim = b[d];
+          if (!dim || typeof dim.limit !== 'number') continue;
+          const used = Number(dim.used || 0);
+          if (used >= dim.limit) {
+            events.push({ kind: 'budget_warn', dim: d, used, limit: dim.limit, at: now });
+            dim.warned = true;
+          }
+        }
+        const exceeded = events.length > 0;
+
+        if (args.warnAt !== undefined && args.warnAt !== null) {
+          const w = Number(args.warnAt);
+          if (!(w > 0 && w <= 1)) return { ok: false, code: 'bad_warnAt', text: 'warnAt 必须在 (0,1] 之间' };
+          for (const d of DIMS) if (b[d]) b[d].warnAt = w;
+        }
+        if (args.onExceed !== undefined && args.onExceed !== null) {
+          const oe = String(args.onExceed);
+          if (!['warn', 'stop', 'close'].includes(oe)) return { ok: false, code: 'bad_onExceed', text: 'onExceed 只能是 warn/stop/close' };
+          b.onExceed = oe;
+        }
+
+        // ③ used 单调不减；要清零必须显式 reset=true
+        if (reset) for (const d of DIMS) if (b[d]) { b[d].used = 0; b[d].warned = false; }
+
+        const to = {};
+        for (const d of DIMS) to[d] = { limit: b[d] && b[d].limit, used: (b[d] && b[d].used) || 0 };
+
+        // ② 每次改动都进 history（旧值→新值 + 谁 + 何时 + 理由）
+        b.history.push({ at: now, by: actor, reason, from, to, reset, exceeded });
+        if (b.history.length > 200) b.history = b.history.slice(-200);
+        task.budget = b;
+        task.updatedAt = now;
+        save(state);
+
+        return {
+          ok: true, name: task.name, from, to,
+          warnAt: (b.money && b.money.warnAt) || 0.8,
+          onExceed: b.onExceed || 'stop',
+          historyCount: b.history.length,
+          events,
+          text: `预算已更新（${b.history.length} 条历史）${exceeded ? `；已超额：${events.map((e) => e.dim).join('/')}` : ''}`,
+        };
+      }
       if (action === 'stop') {
         const d = defTaskStop;
         return d.execute({ id: task.id, reason: args && args.reason }, exec);
@@ -656,13 +757,15 @@ export function apply(ctx, config = {}) {
 
   const defWorker = {
     name: 'task_worker',
-    description: 'Bind workers to tasks: create/move/list/find/state/stop/cancel. move moves a worker (and its card) from one task to another.',
+    description: 'Bind workers to tasks: create/move/list/find/state/stop/cancel. move moves a worker (and its card) from one task to another. 任务定位参数统一为 name；task 仅为兼容别名。',
     parameters: {
       type: 'object', additionalProperties: false,
       properties: {
         action: { type: 'string', enum: ['create', 'move', 'list', 'find', 'state', 'stop', 'cancel'], description: '要执行的动作' },
-        task: { type: 'string', description: '任务名（create/state/stop/cancel 必填）' },
-        name: { type: 'string', description: 'worker 会话 id 或名字' },
+        name: { type: 'string', description: '任务名（与 manage/board/round/repo 一致；create/state/stop/cancel 必填）' },
+        session: { type: 'string', description: 'worker 会话 id（create 必填）' },
+        task: { type: 'string', description: '已废弃：name 的旧别名，仍当任务名用' },
+        worker: { type: 'string', description: '已废弃：session 的旧别名' },
         card: { type: 'string', description: '任务卡内容（create 的卡；move 的新卡）' },
         from: { type: 'string', description: 'move：原任务名' },
         to: { type: 'string', description: 'move：目标任务名' },
@@ -687,15 +790,19 @@ export function apply(ctx, config = {}) {
         return { ok: true, count: hit.length, workers: hit, text: hit.length ? hit.map((r) => `${r.worker}@${r.task}`).join('\n') : '没有绑定' };
       }
 
-      const targetName = action === 'move' ? (args && args.to) : (args && args.task);
-      const task = byName(state, targetName);
-      if (!task) return { ok: false, text: `找不到任务 ${targetName}` };
+      // 定位参数统一为 name（task 仅为兼容别名）；session=worker 会话（worker 是旧别名）
+      const usedDeprecatedTask = Boolean(args && args.task && !args.name);
+      const locateName = action === 'move' ? (args && args.to) : (args && (args.name || args.task));
+      const task = byName(state, locateName);
+      if (!task) return { ok: false, text: `找不到任务 ${locateName}` };
+      const deprecationNote = usedDeprecatedTask ? '（task 参数已废弃，请用 name）' : '';
       const g = guard(actor, `task_worker.${action}`, task);
       if (!g.ok) return denyOf(g);
-      const who = String((args && args.name) || '').trim();
+      // worker 是谁：session 为权威，worker 为旧别名
+      const who = String((args && (args.session || args.worker)) || '').trim();
 
       if (action === 'create') {
-        if (!who) return { ok: false, text: 'task_worker.create 需要 name（worker 会话 id）' };
+        if (!who) return { ok: false, text: 'task_worker.create 需要 session（worker 会话 id）' };
         task.members = Array.isArray(task.members) ? task.members : [];
         if (!task.members.includes(who)) task.members.push(who);
         task.roles = task.roles || {};
@@ -705,7 +812,7 @@ export function apply(ctx, config = {}) {
         if (args && args.card) task.card = String(args.card).slice(0, 2000);
         task.updatedAt = Date.now();
         save(state);
-        return { ok: true, worker: who, task: task.name, text: `已把 ${who} 绑到「${task.name}」` };
+        return { ok: true, worker: who, task: task.name, deprecated: usedDeprecatedTask, text: `已把 ${who} 绑到「${task.name}」${deprecationNote}` };
       }
 
       if (action === 'move') {
@@ -745,7 +852,7 @@ export function apply(ctx, config = {}) {
 
   const defRound = {
     name: 'task_round',
-    description: 'Advance a task round: next / ahead / back. ahead needs a pio; back needs pio and message.',
+    description: 'Advance a task round: state / next / ahead / back. ahead needs a pio; back needs pio and message. 任务定位参数统一为 name；task 仅为兼容别名。',
     parameters: {
       type: 'object', additionalProperties: false,
       properties: {
@@ -820,7 +927,7 @@ export function apply(ctx, config = {}) {
 
   const defBoard = {
     name: 'task_board',
-    description: 'Task board messages: create/delete/list/find. delete is project-manager only and takes id.',
+    description: 'Task board messages: create/delete/list/find. delete is project-manager only and takes id. 任务定位参数统一为 name；task 仅为兼容别名。',
     parameters: {
       type: 'object', additionalProperties: false,
       properties: {
@@ -886,7 +993,7 @@ export function apply(ctx, config = {}) {
 
   const defRepo = {
     name: 'task_repo',
-    description: 'Attach a task to a git branch, record commits and checkpoints. attach/checkpoint/status/rewind.',
+    description: 'Attach a task to a git branch, record commits and checkpoints. attach/list/checkpoint/rewind/log (checkpoint needs commit). 任务定位参数统一为 name；task 仅为兼容别名。',
     parameters: {
       type: 'object', additionalProperties: false,
       properties: {
@@ -922,10 +1029,14 @@ export function apply(ctx, config = {}) {
         return { ok: true, name: task.name, commits: rows, text: rows.length ? rows.join('\n') : '没有记录到提交' };
       }
       if (action === 'checkpoint') {
-        Object.assign(task, addCheckpoint(task, { round: Number((args && args.round) || task.round || 1), commit: String((args && args.commit) || ''), at: Date.now(), by: actor }));
-        if (args && args.commit) Object.assign(task, recordCommit(task, { commit: String(args.commit) }));
+        // 2026-12-05 用户定：checkpoint 必须带 commit（先 git commit 再打点），空值一律拒绝
+        const commit = String((args && args.commit) || '').trim();
+        if (!commit) return { ok: false, code: 'needs_commit', text: 'task_repo.checkpoint 需要 commit（先 git commit 再打点）' };
+        if (!/^[0-9a-f]{7,40}$/i.test(commit)) return { ok: false, code: 'bad_commit', text: `commit 必须是 7–40 位十六进制（收到「${commit}」）` };
+        Object.assign(task, addCheckpoint(task, { round: Number((args && args.round) || task.round || 1), commit, at: Date.now(), by: actor }));
+        Object.assign(task, recordCommit(task, { commit }));
         save(state);
-        return { ok: true, name: task.name, text: `已记录检查点（r${Number((args && args.round) || task.round || 1)}）` };
+        return { ok: true, name: task.name, commit, text: `已记录检查点（r${Number((args && args.round) || task.round || 1)}，${commit.slice(0, 7)}）` };
       }
       if (action === 'attach') {
         const branch = String((args && args.branch) || '') || branchNameFor(task, task.round || 1);
@@ -1071,6 +1182,7 @@ export function apply(ctx, config = {}) {
 
 /** 供自测复用（不依赖 ctx） */
 export const _internals = { TOOLS, load, save, STATE_FILE, newTask, statusLine, buildInboxMessage };
+
 
 
 

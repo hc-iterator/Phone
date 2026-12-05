@@ -37,6 +37,18 @@
 | `task_board` | 留言（≤100 字） |
 | `task_list` | 列出任务（按角色裁剪视图） |
 
+## 新五工具（task_* 的 action 路由层）
+
+| 工具 | 动作 |
+|---|---|
+| `task_manage` | `list` / `find` / `create` / `update` / `state` / `status` / `stop` / `cancel` |
+| `task_worker` | `create` / `move` / `list` / `find` / `state` / `stop` / `cancel` |
+| `task_round` | `state` / `next` / `ahead` / `back` |
+| `task_board` | `create` / `list` / `find` / `delete` |
+| `task_repo` | `attach` / `list` / `checkpoint` / `rewind` / `log` |
+
+**参数口径（2026-12-05 冻结）**：五个工具的**任务定位参数统一为 `name`**，`task` 仅为兼容别名（用了会在返回里提示「task 参数已废弃，请用 name」）；worker 会话用 `session`（`worker` 为旧别名）。`task_worker.create` 形如 `create name <任务名> session <会话id> card <卡>`。只有 `task_board.delete` 用 `id`。
+
 工具名全部满足 `^[a-zA-Z0-9_-]+$`。
 
 ## 存储

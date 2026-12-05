@@ -89,6 +89,12 @@ await call('task_board', { action: 'find', name: '序列化卡', keyword: '留�
 
 await call('task_repo', { action: 'list', name: '序列化卡' });
 await call('task_repo', { action: 'attach', name: '序列化卡' });
+const noCommit = await call('task_repo', { action: 'checkpoint', name: '序列化卡' });
+ok('1c checkpoint 缺 commit 被拒', !!noCommit && noCommit.ok === false && String(noCommit.text || '').includes('需要 commit'), String(noCommit && noCommit.text));
+
+const badCommit = await call('task_repo', { action: 'checkpoint', name: '序列化卡', commit: 'xyz' });
+ok('1d commit 非十六进制被拒', !!badCommit && badCommit.ok === false && String(badCommit.text || '').includes('十六进制'), String(badCommit && badCommit.text));
+
 await call('task_repo', { action: 'checkpoint', name: '序列化卡', commit: 'abcdef1' });
 
 // 别名壳
