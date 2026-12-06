@@ -478,12 +478,9 @@ window.__ModuleLoader__.load({
     return {
       inject: ['slots'],
       apply(ctx) {
-        ctx.slots.inject('sidebar.workspaces.session.menu.item', () => ctx.slots.register(
-          { name: 'sidebar.workspaces.session.menu.item', id: 'pm-settings', order: 610, label: '设置' }, MenuSettingsItem));
-        ctx.slots.inject('shell.overlay', () => ctx.slots.register(
-          { name: 'shell.overlay', id: 'pm-session-settings', order: 900 }, Overlay));
-        ctx.slots.inject('settings.section', () => ctx.slots.register(
-          { name: 'settings.section', id: 'admin-gate', order: 60, label: '会话设置' }, SettingsSection));
+        // 2026-12-05 拆包：会话设置页 / 悬浮层 / 侧栏菜单项 已归 dsh-session-settings。
+        // 这里若继续注册同一批 slot，会出现两套菜单与两层遮罩（焦点互抢、菜单重复）。
+        // 本插件前端只保留权限相关能力，不再注入任何 UI。
       },
     };
   },

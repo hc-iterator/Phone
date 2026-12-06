@@ -388,6 +388,11 @@ export function fuseHits(task, used) {
 export function shouldKeepAlive(task, { keepAlive = false, now = Date.now(), freshMs = 30 * 60_000 } = {}) {
   if (!task || keepAlive !== true) return false;
   if (task.paused === true) return false;
+  // 2026-12-05 补：已作废/已收口的卡一律不再催。
+  // 实测事故：卡 cancel 之后 exploring 仍是 running，shouldKeepAlive 只查阶段状态，
+  // 于是 keepAlive 继续每 60 秒唤醒 5 个成员，往留言板里刷"任务仍在进行"。
+  const lc = String(task.lifecycle || '');
+  if (lc === 'cancelled' || lc === 'closed') return false;
   const st = task.status || {};
   const allDone = STAGES.every((s) => st[s] === 'completed');
   if (allDone) return false;

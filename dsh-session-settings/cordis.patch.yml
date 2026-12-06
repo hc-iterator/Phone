@@ -1,0 +1,4 @@
+- insert:
+    - id: dsh-session-settings
+      name: 'dsh-session-settings'
+      config: {}

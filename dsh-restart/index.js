@@ -165,6 +165,8 @@ export function recordVote(state, sid, decision, reason, now = Date.now()) {
  * 审批岗按原制度单独加入。
  */
 export function pickVoteTargets(items = [], requester = '', approvalId = null, approvalAlive = true) {
+  // 2026-12-05 用户定的口径：approver 收不到重启通知，因此也不能算未决投票人，否则表决永远卡住。
+  const usable = (x) => Boolean(x) && x !== requester && !skipRestartNotice(String(x), home);
   const union = new Set();
   const req = String(requester || '');
   for (const s of Array.isArray(items) ? items : []) {
@@ -423,7 +425,7 @@ export function apply(ctx) {
    */
   const relay = (toId, kind, body, senderId, mode = 'turn') => {
     // 2026-12-05：恢复/重启类通知一律不投给 approver（用户明令）
-    if ((kind === 'notice' || kind === 'request') && skipRestartNotice(toId)) {
+    if (kind === 'notice' && skipRestartNotice(toId)) {   // 2026-12-05 用户纠正：只跳过'重启后的恢复通知'；投票请求(kind=request)必须照常送达 approver
       try { audit.noteNoticeSkipped(toId, kind); } catch {}
       log('skip approver notice: ' + toId);
       return { ok: true, skipped: 'approver' };

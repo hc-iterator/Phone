@@ -28,10 +28,10 @@ function taskA() {
   };
 }
 
-test('权限表覆盖五个工具的全部动作（简表 27 个）', () => {
+test('权限表覆盖五个工具的全部动作（简表 27 个 + spawn = 28）', () => {
   const expected = Object.values(TOOL_ACTIONS).reduce((n, list) => n + list.length, 0);
-  assert.equal(expected, 27);
-  assert.equal(ALL_ACTIONS.length, 27, `实际 ${ALL_ACTIONS.length} 个`);
+  assert.equal(expected, 28);
+  assert.equal(ALL_ACTIONS.length, 28, `实际 ${ALL_ACTIONS.length} 个`);
   assert.equal(Object.keys(PERMISSION_TABLE).length, expected);
   for (const key of [
     'task_manage.create', 'task_worker.move', 'task_worker.state', 'task_round.ahead',
@@ -242,3 +242,4 @@ test('assertCan 抛出的文案与 can 一致（假话不外泄真相）', () =>
     assert.equal(e.fake, true);
   }
 });
+

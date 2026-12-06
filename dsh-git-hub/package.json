@@ -1,0 +1,19 @@
+{
+  "name": "dsh-git-hub",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Git 与 GitHub 能力：查状态、提交、推送、走加速器访问 GitHub 接口。",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "dsh": ">=0.2.2-rc.5 <0.3"
+  }
+}

@@ -15,7 +15,7 @@
 
 export const TOOL_ACTIONS = {
   task_manage: ['create', 'list', 'find', 'state', 'stop', 'cancel', 'rename', 'budget'],
-  task_worker: ['create', 'move', 'list', 'find', 'state', 'stop', 'cancel'],
+  task_worker: ['create', 'spawn', 'move', 'list', 'find', 'state', 'stop', 'cancel'],
   task_round: ['state', 'next', 'ahead', 'back'],
   task_board: ['create', 'list', 'find', 'delete'],
   task_repo: ['list', 'checkpoint', 'rewind', 'log'],
@@ -241,3 +241,5 @@ export function assertCan(actor, action, task) {
   }
   return r;
 }
+
+

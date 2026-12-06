@@ -761,12 +761,14 @@ export function apply(ctx, config = {}) {
     parameters: {
       type: 'object', additionalProperties: false,
       properties: {
-        action: { type: 'string', enum: ['create', 'move', 'list', 'find', 'state', 'stop', 'cancel'], description: '要执行的动作' },
+        action: { type: 'string', enum: ['create', 'spawn', 'move', 'list', 'find', 'state', 'stop', 'cancel'], description: '要执行的动作（spawn = 自动开新会话并绑卡）' },
         name: { type: 'string', description: '任务名（与 manage/board/round/repo 一致；create/state/stop/cancel 必填）' },
         session: { type: 'string', description: 'worker 会话 id（create 必填）' },
         task: { type: 'string', description: '已废弃：name 的旧别名，仍当任务名用' },
         worker: { type: 'string', description: '已废弃：session 的旧别名' },
-        card: { type: 'string', description: '任务卡内容（create 的卡；move 的新卡）' },
+        card: { type: 'string', description: '任务卡内容（create 的卡；move 的新卡；spawn 的开场指令，缺省按卡自动拼）' },
+        title: { type: 'string', description: 'spawn：新会话标题（≤60 字）' },
+        cwd: { type: 'string', description: 'spawn：新会话工作目录（缺省取进程 cwd）' },
         from: { type: 'string', description: 'move：原任务名' },
         to: { type: 'string', description: 'move：目标任务名' },
       },
@@ -776,7 +778,10 @@ export function apply(ctx, config = {}) {
     async execute(args, exec) {
       const actor = actorOf(exec);
       if (!actor) return { ok: false, text: '拿不到调用者会话 id，拒绝执行' };
-      const action = String((args && args.action) || '');
+      let action = String((args && args.action) || '');
+            // 2026-12-05 口径：能力挂在既有 action 下；spawn 只作废弃别名转发到 create
+            const deprecatedAlias = action === 'spawn';
+            if (deprecatedAlias) action = 'create';
       const state = load();
 
       if (action === 'list' || action === 'find') {
@@ -802,17 +807,79 @@ export function apply(ctx, config = {}) {
       const who = String((args && (args.session || args.worker)) || '').trim();
 
       if (action === 'create') {
-        if (!who) return { ok: false, text: 'task_worker.create 需要 session（worker 会话 id）' };
-        task.members = Array.isArray(task.members) ? task.members : [];
-        if (!task.members.includes(who)) task.members.push(who);
-        task.roles = task.roles || {};
-        if (!task.roles.worker) task.roles.worker = who;
-        task.boundSession = who;
-        task.boundAt = Date.now();
+        // 2026-12-05 口径：一个能力不另开 action。
+        // create 的两条分支：带 session ⇒ 绑已有会话；不带 session ⇒ 自动开新会话并投递指令。
+        const bindExisting = (sid) => {
+          task.members = Array.isArray(task.members) ? task.members : [];
+          if (!task.members.includes(sid)) task.members.push(sid);
+          task.roles = task.roles || {};
+          if (!task.roles.worker) task.roles.worker = sid;
+          task.boundSession = sid;
+          task.boundAt = Date.now();
+          task.updatedAt = Date.now();
+        };
+
+        if (!who) {
+          // 分支 B：自动新建会话（原 spawn 行为）
+          const sc = ctx.get ? ctx.get('sessionController') : undefined;
+          if (!sc || typeof sc.create !== 'function') {
+            return { ok: false, code: 'spawn_unsupported', text: '宿主没有 sessionController.create，无法自动开新会话' };
+          }
+          const cwd = String((args && args.cwd) || task.cwd || process.cwd());
+          const title = String((args && args.title) || `Worker·${task.name}`).slice(0, 60);
+          let created = null;
+          try {
+            created = await sc.create({ cwd, title });
+          } catch (e) {
+            return { ok: false, code: 'create_failed', text: `开新会话失败：${e && e.message ? e.message : String(e)}` };
+          }
+          const sessionId = String((created && (created.sessionId || (created.session && created.session.id) || created.id)) || '');
+          if (!sessionId) return { ok: false, code: 'create_failed', text: 'create 没有返回 sessionId' };
+
+          try {
+            bindExisting(sessionId);
+            const w = save(state);
+            if (!w || w.ok === false) throw new Error((w && w.error) || '写盘失败');
+          } catch (e) {
+            return { ok: false, code: 'bind_failed', sessionId, task: task.name, text: `会话已建但绑卡失败：${e && e.message ? e.message : String(e)}` };
+          }
+
+          const fallback = [
+            `任务：${task.name}`,
+            `目标：${task.goal || '（未填写）'}`,
+            Array.isArray(task.steps) && task.steps.length ? `步骤：\n${task.steps.map((s, i) => `${i + 1}. ${s}`).join('\n')}` : '',
+            Array.isArray(task.checks) && task.checks.length ? `检查项：\n${task.checks.map((s) => `- ${s}`).join('\n')}` : '',
+            '完成后用 task_round 推进并 report_ack。',
+          ].filter(Boolean).join('\n');
+          const body = String((args && args.card) || fallback).slice(0, 2000);
+
+          if (typeof sc.prompt !== 'function') {
+            return { ok: false, code: 'prompt_failed', sessionId, task: task.name, promptSent: false, text: '会话已建、已绑卡，但宿主没有 sessionController.prompt，任务未投递' };
+          }
+          try {
+            // 2026-12-05：prompt 前必须显式 resume（否则 prompt rejected）
+            if (typeof sc.resolveAgent === 'function') { try { await sc.resolveAgent(sessionId); } catch {} }
+            await sc.prompt({ requestId: 'spawn-' + Date.now() + '-' + Math.random().toString(16).slice(2, 8), sessionId, mode: 'queue', content: [{ type: 'text', text: body }] }, new AbortController().signal);
+          } catch (e) {
+            return { ok: false, code: 'prompt_failed', sessionId, task: task.name, promptSent: false, text: `任务投递失败：${e && e.message ? e.message : String(e)}` };
+          }
+          return {
+            ok: true, sessionId, task: task.name, promptSent: true, cwd,
+            worker: sessionId,
+            ...(deprecatedAlias ? { deprecated: 'spawn 已废弃，请用 create 且省略 session' } : {}),
+            text: `已开新会话 ${sessionId}，绑定到「${task.name}」并投递任务${deprecatedAlias ? '（spawn 已废弃，请用 create 且省略 session）' : ''}`,
+          };
+        }
+
+        // 分支 A：绑已有会话
+        bindExisting(who);
         if (args && args.card) task.card = String(args.card).slice(0, 2000);
-        task.updatedAt = Date.now();
         save(state);
-        return { ok: true, worker: who, task: task.name, deprecated: usedDeprecatedTask, text: `已把 ${who} 绑到「${task.name}」${deprecationNote}` };
+        return {
+          ok: true, worker: who, task: task.name, deprecated: usedDeprecatedTask,
+          ...(deprecatedAlias ? { deprecatedAlias: 'spawn 已废弃，请用 create 且省略 session' } : {}),
+          text: `已把 ${who} 绑到「${task.name}」${deprecationNote}${deprecatedAlias ? '（spawn 已废弃，请用 create 且省略 session）' : ''}`,
+        };
       }
 
       if (action === 'move') {
@@ -918,6 +985,15 @@ export function apply(ctx, config = {}) {
       if (action === 'back' && r.notify === 'pm') {
         notifyManager(task, '回退前', `回退到 ${r.stage}（第 ${r.round} 轮）`, actor);
         r.notifiedPM = true;
+      }
+      // 事件③：next 填「已完成」——不改状态，只通知签发管理员（手稿 12-02 P4）
+      // 2026-12-05 补：lib/round.js 早已产出 notify_pm 事件，路由层没接，等于静默吞掉。
+      if (action === 'next') {
+        const pmEvent = (Array.isArray(r.events) ? r.events : []).find((e) => e && e.kind === 'notify_pm');
+        if (pmEvent) {
+          notifyManager(task, `${pmEvent.stage} 进行中`, `${pmEvent.stage} 申请完成（状态未变）`, actor);
+          r.notifiedPM = true;
+        }
       }
 
       const extra = r.wokeTester ? `（已唤醒 Tester ${r.wokeTester}）` : (r.needsTester ? '（缺 Tester，已通知 PM）' : (r.notifiedPM ? '（已通知 PM）' : ''));
@@ -1169,7 +1245,7 @@ export function apply(ctx, config = {}) {
           entry.memberIdx = ((entry.memberIdx || 0) + 1) % members.length;
           entry.total = (entry.total || 0) + 1;
           keepalive.set(id, entry);
-          void wakeMember(member, `【系统】任务 ${id} 仍在进行，请用 task_status 推进或用 task_board 留言；完成后调 report_ack。`);
+          void wakeMember(member, `【系统】任务 ${id} 仍在进行，请用 task_round(action=next/ahead/back) 推进阶段、用 task_board 留言；完成后调 report_ack。`);
         } else {
           keepalive.set(id, entry);
         }
@@ -1182,6 +1258,8 @@ export function apply(ctx, config = {}) {
 
 /** 供自测复用（不依赖 ctx） */
 export const _internals = { TOOLS, load, save, STATE_FILE, newTask, statusLine, buildInboxMessage };
+
+
 
 
 
