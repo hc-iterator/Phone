@@ -74,9 +74,12 @@ for (const nm of FIVE) {
 }
 ok('3 五工具参数名一致（name 权威、task 非必填、description 统一）', schemaIssues.length === 0, schemaIssues.join(';'));
 
-// ④ 缺 session
+// ④ 缺 session：2026-12-05 起语义变了——不传 session = 自动开新会话（不再是报错）。
+//    宿主没有 sessionController 时必须明确回 spawn_unsupported，不许静默。
 const r4 = await worker.execute({ action: 'create', name: '甲卡', card: '卡C' }, exec);
-ok('4 缺 session 报错', r4.ok === false && String(r4.text || '').includes('需要 session'), String(r4.text || ''));
+ok('4 缺 session = 自动开新会话（无宿主服务时回 spawn_unsupported）',
+  (r4.ok === true && Boolean(r4.sessionId)) || (r4.code === 'spawn_unsupported'),
+  JSON.stringify({ ok: r4.ok, code: r4.code, sessionId: r4.sessionId, text: r4.text }));
 
 // ⑤ 任务不存在
 const r5 = await worker.execute({ action: 'create', name: '不存在的卡', session: 'session-w5' }, exec);
