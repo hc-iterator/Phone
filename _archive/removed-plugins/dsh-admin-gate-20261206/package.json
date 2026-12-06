@@ -1,0 +1,32 @@
+{
+  "name": "@local/dsh-admin-gate",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "description": "管理员权限闸门：谁算管理员、谁能授予或撤销权限，全部记入 %DSH_HOME%/pm 审计，并带一个网页设置面板。",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "external": [
+        "@deepseek-ai/dsh-client-ui-primitives"
+      ],
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-ui-workspace"
+      ]
+    }
+  },
+  "meta": {
+    "title": "DSH Admin Gate",
+    "description": "管理员权限闸门：谁算管理员、谁能授予或撤销权限，全部记入 %DSH_HOME%/pm 审计，并带一个网页设置面板。"
+  }
+}
