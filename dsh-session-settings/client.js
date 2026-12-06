@@ -447,6 +447,81 @@ window.__ModuleLoader__.load({
 
     function SettingsSection() { useCss(); return h('div', { style: { height: '100%' } }, h(SessionSettingsPage, { autoSave: true })); }
 
+    /**
+     * 管理员名单设置节。
+     *
+     * 只调两条路由：GET /admins 与 POST /set-admins。
+     * 「不能删到 0 个」由宿主校验并返回固定文案，这里只负责把错误原样显示出来——
+     * 前端复制一份规则就会出现两套说法，所以规则只有宿主一份。
+     */
+    function AdminsSection() {
+      useCss();
+      const [list, setList] = React.useState(null);
+      const [err, setErr] = React.useState('');
+      const [busy, setBusy] = React.useState(false);
+      const [newSid, setNewSid] = React.useState('');
+      const [newTitle, setNewTitle] = React.useState('');
+
+      const load = React.useCallback(async () => {
+        const r = await get('/admins');
+        if (r && r.ok) { setList(Array.isArray(r.admins) ? r.admins : []); setErr(''); }
+        else { setErr((r && r.error) || '读取失败'); setList([]); }
+      }, []);
+      React.useEffect(() => { load(); }, [load]);
+
+      const save = async (next) => {
+        setBusy(true);
+        const r = await post('/set-admins', { admins: next });
+        setBusy(false);
+        if (r && r.ok) { setList(r.admins || []); setErr(''); return true; }
+        setErr((r && r.error) || '保存失败');
+        return false;
+      };
+
+      const add = async () => {
+        const sessionId = newSid.trim();
+        if (!sessionId) { setErr('请先粘贴 sessionId'); return; }
+        const okAdd = await save([...(list || []), { sessionId, title: newTitle.trim() }]);
+        if (okAdd) { setNewSid(''); setNewTitle(''); }
+      };
+
+      const remove = async (sessionId) => {
+        await save((list || []).filter((a) => a.sessionId !== sessionId));
+      };
+
+      const inputStyle = { width: '100%', padding: '6px 8px', borderRadius: '6px', border: '1px solid var(--dsw-alias-border-l2)', background: 'var(--dsw-alias-bg-base)', color: 'var(--dsw-alias-label-primary)', fontSize: '13px' };
+
+      return h('div', { style: { padding: '16px', display: 'grid', gap: '12px', alignContent: 'start' } },
+        h('div', { style: { fontSize: '13px', color: 'var(--dsw-alias-label-secondary)' } },
+          '管理员：拥有任务管理、审批与设置权限的会话。至少保留 1 个。'),
+        list === null ? h('div', { style: { fontSize: '13px' } }, '加载中…') : null,
+        (list || []).map((a) => h('div', {
+          key: a.sessionId,
+          style: { display: 'flex', alignItems: 'center', gap: '10px', padding: '8px', border: '1px solid var(--dsw-alias-border-l2)', borderRadius: '8px' },
+        },
+        h('div', { style: { flex: 1, minWidth: 0 } },
+          h('div', { style: { fontSize: '13px', overflow: 'hidden', textOverflow: 'ellipsis' } }, a.title || '(未命名)'),
+          h('div', { style: { fontSize: '11px', color: 'var(--dsw-alias-label-tertiary)', fontFamily: 'monospace', overflow: 'hidden', textOverflow: 'ellipsis' } }, a.sessionId)),
+        h('button', {
+          type: 'button',
+          disabled: busy || (list || []).length <= 1,
+          title: (list || []).length <= 1 ? '至少保留 1 个管理员' : '移除',
+          onClick: () => remove(a.sessionId),
+          style: { padding: '4px 10px', borderRadius: '6px', border: '1px solid var(--dsw-alias-border-l2)', background: 'transparent', color: 'var(--dsw-alias-label-primary)', cursor: 'pointer', fontSize: '12px' },
+        }, '移除'))),
+        h('div', { style: { display: 'grid', gap: '8px', borderTop: '1px solid var(--dsw-alias-border-l3)', paddingTop: '12px' } },
+          h('div', { style: { fontSize: '12px', fontWeight: 500 } }, '添加管理员'),
+          h('input', { value: newSid, placeholder: 'session-xxxxxxxx-…', onChange: (e) => setNewSid(e.target.value), style: { ...inputStyle, fontFamily: 'monospace' } }),
+          h('input', { value: newTitle, placeholder: '标题（可选，例如：项目经理）', onChange: (e) => setNewTitle(e.target.value), style: inputStyle }),
+          h('button', {
+            type: 'button',
+            disabled: busy,
+            onClick: add,
+            style: { justifySelf: 'start', padding: '6px 14px', borderRadius: '6px', border: '1px solid var(--dsw-alias-border-l2)', background: 'var(--dsw-alias-interactive-bg-hover)', color: 'var(--dsw-alias-label-primary)', cursor: 'pointer', fontSize: '13px' },
+          }, busy ? '保存中…' : '添加')),
+        err ? h('div', { className: 'ssg-err' }, err) : null);
+    }
+
     // 归档会话集合：宿主 GET /.dsh-session-settings/archived 提供（读 workspace.json 的
     // global.archivedSessionIds）。整页共用一份、30 秒过期，避免每个会话行各发一次请求。
     let archivedCache = { at: 0, ids: null, pending: null };

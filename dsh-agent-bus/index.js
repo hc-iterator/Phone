@@ -25,7 +25,6 @@ import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { zstdDecompressSync } from 'node:zlib';
 import { AckLedger, FIXED_ACK_PROMPT, shouldTrackAck, canStopTask } from './lib/ack.js';
 
 export const name = '@local/dsh-agent-bus';
@@ -587,8 +586,7 @@ export function apply(ctx, config = {}) {
   /**
    * 真正"此刻有一个回合在跑"的会话（本地补丁，2026-11-11）。
    *
-   * 之前 `agent_sessions` 用 `liveIds()` 判定，那是"会话是否被加载在内存里"——
-   * 一个会话被唤醒过一次就会一直挂在注册表里，于是界面显示"正在运行"，
+     * 一个会话被唤醒过一次就会一直挂在注册表里，于是界面显示"正在运行"，
    * 实际上一小时没有任何动作（用户实测：Worker_Pico_Low 16:45 之后再没动过，标记仍在）。
    *
    * 现在改成读每个 agent 自己的 `status`：`'running'` 表示有回合在跑，`'idle'` 表示没有。
@@ -781,76 +779,6 @@ export function apply(ctx, config = {}) {
     },
   };
 
-  const defSessions = {
-    name: 'agent_sessions',    description:
-      'List conversations (sessions) with title, session id and workspace. Read-only. ' +
-      'Includes sessions that are not currently running, newest first. ' +
-      '`*` marks a session that has a turn in flight right now (not merely one that was ever woken). ' +
-      'Use it to find the exact `to` for agent_send / dsh_wake_session.',
-    parameters: {
-      type: 'object', additionalProperties: false,
-      properties: {
-        workspace: { type: 'string', description: 'Only workspaces whose title or path contains this text.' },
-        limit: { type: 'integer', description: 'Max rows to return (default 50, max 500).' },
-      },
-    },
-    output: {
-      schema: { type: 'object', additionalProperties: true },
-      render: (_a, v) => [{ type: 'text', text: typeof v?.text === 'string' ? v.text : JSON.stringify(v) }],
-    },
-    async execute(args) {
-      let alive = [];
-      try { alive = liveRunningIds(); } catch { alive = []; }
-      const running = new Set(alive);
-      const { total, rows } = listSessions({ limit: args?.limit, workspace: args?.workspace });
-      const now = Date.now();
-      /**
-       * 卡住上限（用户定：15 分钟）。
-       *
-       * 判定语义：`status === 'running'` 表示"有回合在跑"，但回合可能卡在等模型返回、
-       * 等工具、等审批上——那种情况下它永远不结束，"运行中"就成了假话。
-       * 所以再叠一层：15 分钟没有任何进展 ⇒ 标"疑似卡住"。
-       */
-      const STUCK_MS = 15 * 60 * 1000;
-      for (const r of rows) {
-        r.running = running.has(r.sessionId);
-        const t = lastActivityMs(r.sessionId);
-        r.lastActivity = t === undefined ? null : new Date(t).toISOString();
-        r.idleMinutes = t === undefined ? null : Math.floor((now - t) / 60000);
-        r.stuck = r.running && t !== undefined && now - t > STUCK_MS;
-      }
-      if (rows.length === 0) return { ok: true, total: 0, rows: [], text: '没有找到会话。' };
-      const wsWidth = Math.max(...rows.map((r) => String(r.workspace).length), 9);
-      const age = (r) => {
-        if (r.idleMinutes === null) return '无记录';
-        if (r.idleMinutes < 1) return '刚刚';
-        if (r.idleMinutes < 60) return `${r.idleMinutes} 分钟前`;
-        return `${Math.floor(r.idleMinutes / 60)} 小时前`;
-      };
-      const lines = rows.map((r) => {
-        const mark = r.running ? '*' : ' ';
-        const state = r.running
-          ? (r.stuck ? `运行中·疑似卡住（${age(r)}无进展）` : `运行中（最后进展 ${age(r)}）`)
-          : (r.idleMinutes !== null && r.idleMinutes <= 2 ? '已加载·空闲' : `空闲（${age(r)}无动作）`);
-        return `${mark} ${r.sessionId}  ${String(r.workspace).padEnd(wsWidth)}  ${r.title || '(无标题)'}  ${state}`;
-      });
-      return {
-        ok: true,
-        total,
-        rows,
-        text: `${lines.join('\n')}\n\n共 ${total} 个会话，显示 ${rows.length} 个`
-          + `（* = 现在有回合在跑；超过 15 分钟无进展标"疑似卡住"；空白 = 没有回合在跑）`,
-      };
-    },
-  };
-
-  /**
-   * 群发（2026-11-12 用户要求）。
-   *
-   * 与 agent_send 的差别：一次解析多个目标、逐个投递、逐个回报；
-   * 任何一条正文命中密钥就整次取消（不能发一半）。
-   * 审计：每个目标一行，同一次调用带同一个 broadcastGroup。
-   */
   const defBroadcast = {
     name: 'agent_broadcast',
     description:
@@ -1208,7 +1136,6 @@ export function apply(ctx, config = {}) {
   ctx.effect(() => ctx.tools.register(defSend), 'dsh-agent-bus: agent_send');
   ctx.effect(() => ctx.tools.register(defBroadcast), 'dsh-agent-bus: agent_broadcast');
   ctx.effect(() => ctx.tools.register(defInbox), 'dsh-agent-bus: agent_inbox');
-  ctx.effect(() => ctx.tools.register(defSessions), 'dsh-agent-bus: agent_sessions');
   ctx.effect(() => ctx.tools.register(defReportAck), 'dsh-agent-bus: report_ack');
   ctx.effect(() => ctx.tools.register(defCommandSend), 'dsh-agent-bus: 指令发送');
   ctx.effect(() => ctx.tools.register(defCommandReply), 'dsh-agent-bus: 指令回复');
@@ -1240,8 +1167,6 @@ export function apply(ctx, config = {}) {
 //         + 会话日志里的 session/title 事件（对话名，最后一条胜出）
 // 全部只读；不写、不删、不改任何会话文件。
 
-const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
-const titleCache = new Map(); // file -> { mtimeMs, size, title }
 
 function dshHome() {
   return process.env.DSH_HOME || path.join(os.homedir(), '.dsh');
@@ -1276,136 +1201,6 @@ export function readArchivedIds(file = workspaceJson()) {
  * 于是只能解出那条头部。做法：按 magic 逐帧定位，各自解压后合并。
  * 帧长未知不影响——从帧头开始解，解码器读完自己那一帧就停。
  */
-export function decodeSessionEvents(file) {
-  let buf;
-  try { buf = fs.readFileSync(file); } catch { return []; }
-  const events = [];
-  let i = 0;
-  while ((i = buf.indexOf(ZSTD_MAGIC, i)) !== -1) {
-    try {
-      const text = zstdDecompressSync(buf.subarray(i)).toString('utf8');
-      for (const line of text.split('\n')) {
-        if (!line) continue;
-        try { events.push(JSON.parse(line)); } catch {}
-      }
-    } catch {}
-    i += ZSTD_MAGIC.length;
-  }
-  return events;
-}
-
-/** 折叠标题：最后一条 session/title 胜出（与 dsh-session-title 的语义一致）。 */
-export function foldSessionTitle(events) {
-  let title = null;
-  for (const e of events) {
-    if (e && e.type === 'session/title' && e.data && typeof e.data.title === 'string') title = e.data.title;
-  }
-  return title;
-}
-
-/** 一个文件里所有 zstd 帧的起始偏移。 */
-function frameOffsets(buf) {
-  const offs = [];
-  let i = 0;
-  while ((i = buf.indexOf(ZSTD_MAGIC, i)) !== -1) { offs.push(i); i += ZSTD_MAGIC.length; }
-  return offs;
-}
-
-/** 一个帧里的全部事件；解不开返回空数组。 */
-function frameEvents(buf, off) {
-  let text;
-  try { text = zstdDecompressSync(buf.subarray(off)).toString('utf8'); } catch { return []; }
-  const out = [];
-  for (const line of text.split('\n')) {
-    if (!line) continue;
-    try { out.push(JSON.parse(line)); } catch {}
-  }
-  return out;
-}
-
-/**
- * 读一个会话的标题，按 (mtime, size) 缓存。
- *
- * 帧从**后往前**扫，命中第一条 session/title 即停：标题很少变，几乎总在尾部几帧里，
- * 不必把整份日志（几百帧）解完。567 个会话只解当前页，且每页只解尾部。
- */
-function readTitle(file) {
-  let st, buf;
-  try { st = fs.statSync(file); buf = fs.readFileSync(file); } catch { return null; }
-  const hit = titleCache.get(file);
-  if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return hit.title;
-  let title = null;
-  const offs = frameOffsets(buf);
-  for (let k = offs.length - 1; k >= 0; k -= 1) {
-    const found = foldSessionTitle(frameEvents(buf, offs[k]));
-    if (found) { title = found; break; }
-  }
-  titleCache.set(file, { mtimeMs: st.mtimeMs, size: st.size, title });
-  return title;
-}
-
-/** sessionId -> { workspace, workspacePath }，来自 workspace.json。 */
-function readWorkspaceIndex() {
-  const map = new Map();
-  try {
-    const j = JSON.parse(fs.readFileSync(workspaceJson(), 'utf8'));
-    const table = (j && j.tables && j.tables.workspaces) || {};
-    for (const ws of Object.values(table)) {
-      if (!ws) continue;
-      for (const sid of ws.sessionIds || []) {
-        map.set(String(sid), { workspace: ws.title || null, workspacePath: ws.path || null });
-      }
-    }
-  } catch {}
-  return map;
-}
-
-/**
- * 列出会话，按最近写入倒序。
- * @param {{limit?: number, workspace?: string}} opts
- * @returns {{total: number, rows: object[]}}
- */
-export function listSessions({ limit, workspace } = {}) {
-  const root = sessionsRoot();
-  const known = readWorkspaceIndex();
-  const rows = [];
-  let wsDirs = [];
-  try { wsDirs = fs.readdirSync(root, { withFileTypes: true }); } catch { return { total: 0, rows: [] }; }
-  for (const wsDir of wsDirs) {
-    if (!wsDir.isDirectory()) continue;
-    let subs = [];
-    try { subs = fs.readdirSync(path.join(root, wsDir.name), { withFileTypes: true }); } catch { continue; }
-    for (const s of subs) {
-      if (!s.isDirectory() || !s.name.startsWith('session-')) continue;
-      const file = path.join(root, wsDir.name, s.name, 'session.v4.jsonl.zstd');
-      let mtimeMs = 0;
-      try { mtimeMs = fs.statSync(file).mtimeMs; } catch { continue; }
-      const meta = known.get(s.name);
-      rows.push({
-        sessionId: s.name,
-        file,
-        mtimeMs,
-        // workspace.json 里没有的会话（旧工作区/已删除工作区）退回用目录名
-        workspace: (meta && meta.workspace) || wsDir.name,
-        workspacePath: (meta && meta.workspacePath) || null,
-      });
-    }
-  }
-  rows.sort((a, b) => b.mtimeMs - a.mtimeMs);
-  const needle = String(workspace || '').trim().toLowerCase();
-  const filtered = needle
-    ? rows.filter((r) => String(r.workspace).toLowerCase().includes(needle)
-        || String(r.workspacePath || '').toLowerCase().includes(needle))
-    : rows;
-  const n = Math.min(Math.max(Number(limit) || 50, 1), 500);
-  const page = filtered.slice(0, n);
-  for (const r of page) {
-    r.title = readTitle(r.file);
-    delete r.file;
-    delete r.mtimeMs;
-  }
-  return { total: filtered.length, rows: page };
-}
 
 function senderOf(exec) {
   try { if (exec?.agent?.id) return String(exec.agent.id); } catch {}

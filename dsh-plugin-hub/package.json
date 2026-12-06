@@ -1,0 +1,19 @@
+{
+  "name": "dsh-plugin-hub",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "插件管理中枢（第一期骨架）：读插件清单、按双向互记 + 同大版本判定兼容。只读，不装配不加载。",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "engine": {
+    "dsh": ">=0.2.2-rc.5 <0.3"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

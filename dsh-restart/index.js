@@ -847,29 +847,6 @@ export function apply(ctx) {
     },
   };
 
-  const defWake = {
-    name: 'dsh_wake_session',
-    description: 'Deliver an Agent message to a session by id, waking it if it is not loaded (agent_send cannot do this). Omit `to` to send to yourself.',
-    parameters: {
-      type: 'object', additionalProperties: false,
-      properties: {
-        to: { type: 'string', description: 'session-<uuid> or bare uuid' },
-        text: { type: 'string' },
-      },
-    },
-    output: {
-      schema: { type: 'object', additionalProperties: true },
-      render: (_a, v) => [{ type: 'text', text: ((typeof (v && v.text) === 'string' ? v.text : JSON.stringify(v))) }],
-    },
-    async execute(args, exec) {
-      const self = senderOf(exec);
-      const to = (args && args.to) || self;
-      if (!to) return { ok: false, text: '拿不到目标会话 id' };
-      const r = relay(to, 'notice', (args && args.text) || 'wake 测试', self || to, 'steer'); // 派活：插队到下一个 step
-      return { ok: !!r.ok, to, via: r.via || 'live', text: (r.ok ? '已投递 → ' + to : '投递失败 → ' + to + '：' + (r.error || '')) };
-    },
-  };
-
   const defStatus = {    name: 'dsh_restart_status',
     description: 'Show the current restart request: phase (collecting/approved/denied/expired/committed), votes, pending peers and denial reasons.',
     parameters: { type: 'object', additionalProperties: false, properties: {} },
@@ -932,7 +909,6 @@ export function apply(ctx) {
   ctx.effect(() => ctx.tools.register(defCommit), 'dsh-restart: dsh_restart_commit');
   ctx.effect(() => ctx.tools.register(defStatus), 'dsh-restart: dsh_restart_status');
   ctx.effect(() => ctx.tools.register(defAudit), 'dsh-restart: restart_audit');
-  ctx.effect(() => ctx.tools.register(defWake), 'dsh-restart: dsh_wake_session');
   ctx.effect(() => ctx.tools.register(voteTool('allow', 'allowdshrestarting', 'Agree to the pending DSH restart.')), 'dsh-restart: allow');
   ctx.effect(() => ctx.tools.register(voteTool('deny', 'stopdshfromrestarting', 'Refuse the pending DSH restart; a reason is required.')), 'dsh-restart: deny');
 

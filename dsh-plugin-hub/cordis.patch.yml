@@ -1,0 +1,5 @@
+# dsh-plugin-hub 的挂载行。第一期只注册两个只读工具，不装配任何插件。
+- insert:
+    - id: dsh-plugin-hub
+      name: 'dsh-plugin-hub'
+      config: {}

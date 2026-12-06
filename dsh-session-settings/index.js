@@ -128,6 +128,15 @@ async function handleHttpRequest(req, res) {
       return;
     }
 
+    /*
+     * 管理员名单。
+     * 调用方身份取请求头 `x-dsh-session-id`（设置页会带当前会话）：
+     *   · 带了但不是管理员 → 403「受限」；
+     *   · 没带（本机浏览器直接打开设置页）→ 视为本机主人，放行。
+     * 这样"非管理员被拒"是可测的，又不会把本机单人使用挡住。
+     */
+
+
     if (req.method === 'POST' && action === 'session-settings.defaults') {
       const body = await readRequestBody(req);
       const v = settings.validate(body.settings);

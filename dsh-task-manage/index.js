@@ -36,6 +36,57 @@ const DSH_HOME = process.env.DSH_HOME || path.join(os.homedir(), '.dsh');
 const STATE_DIR = path.join(DSH_HOME, 'dsh-task-manage');
 const STATE_FILE = path.join(STATE_DIR, 'tasks.json');
 /** 维持台账（模块级：TOOLS 的 execute 与 apply 的定时器共用） */
+// ── 身份提示词注入（2026-12-05 从 dsh-admin-gate 并入）────────────────────
+// 用户定的语义：**启动快照** —— apply() 时把 session-settings 扫一遍算好身份文本，
+// 之后 agent 装配只读这份 Map，绝不读盘；所以改了设置必须重启 DSH 才生效。
+const IDENTITY_SETTINGS_DIR = path.join(DSH_HOME, 'session-settings');
+
+/** 各身份的一句话默认文案（identityPrompt 为空时用） */
+export const IDENTITY_DEFAULTS = {
+  manager: '你是本项目管理员，负责派活、验收与协调。',
+  approver: '你是权限管理员，负责审批越权与重启表决。',
+  worker: '你是本项目 Worker，按任务卡推进并交付。',
+  other: '你是本机助手，按用户当前指令行事。',
+};
+
+/** 读一个会话的设置文件；不存在/损坏都返回 null（不抛、不崩）。 */
+export function readIdentitySettings(sessionId) {
+  try {
+    const raw = fs.readFileSync(path.join(IDENTITY_SETTINGS_DIR, `${String(sessionId || '')}.json`), 'utf8');
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch { return null; }
+}
+
+/** 由设置算身份文本：identityPrompt 优先，否则按身份给默认句；没有身份设置 ⇒ '' */
+export function identityTextFor(sessionId) {
+  const st = readIdentitySettings(sessionId);
+  if (!st) return '';
+  const identity = String(st.identity || '').trim();
+  const prompt = typeof st.identityPrompt === 'string' ? st.identityPrompt.trim() : '';
+  const body = prompt || IDENTITY_DEFAULTS[identity] || '';
+  if (!body) return '';
+  return `【会话设置·身份：${identity || 'worker'}】\n${body}`;
+}
+
+/** 扫一遍 session-settings 建启动快照（只在 apply 时调一次） */
+export function buildIdentitySnapshot() {
+  const out = new Map();
+  let names = [];
+  try { names = fs.readdirSync(IDENTITY_SETTINGS_DIR).filter((n) => n.endsWith('.json') && !n.startsWith('_')); } catch { return out; }
+  for (const name of names) {
+    const sid = name.replace(/\.json$/, '');
+    try {
+      const text = identityTextFor(sid);
+      if (text) out.set(sid, text);
+    } catch { /* 单个文件坏了不影响其它 */ }
+  }
+  return out;
+}
+
+/** 启动快照：sessionId → 身份文本 */
+export const BOOT_IDENTITY = new Map();
+
 const keepalive = new Map();
 /** apply() 注入的运行时上下文（工具 execute 在模块作用域，取不到 apply 的闭包） */
 let activeCtx = null;
@@ -243,7 +294,7 @@ const TOOLS = [
   },
   {
     name: 'task_status',
-    description: 'Advance or roll back one stage (exploring/coding/testing × start/complete/rollback). Enforces the project state machine.',
+    description: 'Advance or roll back one stage (exploring/coding/testing × start/complete/rollback). Runs the project state machine.',
     parameters: {
       type: 'object', additionalProperties: false,
       properties: {
@@ -470,14 +521,232 @@ function notifyManager(task, oldLabel, newLabel, actor) {
   const line = `任务${task.id}：${oldLabel}→${newLabel} by ${actor}`.slice(0, 60);
   void wakeMember(to, line);
 }
+
+// ── 工作文件夹（task_workdir，2026-12-05）────────────────────────────────
+// 手稿：agents/ 是工作文件夹的父目录，PM 全权分配，一个 Worker 一个，可转移。
+const PROJECT_ROOT = process.cwd();
+const AGENTS_DIR = path.join(PROJECT_ROOT, 'agents');
+const WORKDIRS_FILE = path.join(STATE_DIR, 'workdirs.json');
+const WORKDIR_AUDIT = path.join(STATE_DIR, 'workdir-audit.jsonl');
+
+export function loadWorkdirs() {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(WORKDIRS_FILE, 'utf8'));
+    if (parsed && parsed.version === 1 && parsed.items && typeof parsed.items === 'object') return parsed;
+  } catch { /* 不存在或坏文件都当空库 */ }
+  return { version: 1, items: {} };
+}
+
+export function saveWorkdirs(next) {
+  try {
+    fs.mkdirSync(STATE_DIR, { recursive: true });
+    const tmp = `${WORKDIRS_FILE}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(next, null, 2), 'utf8');
+    fs.renameSync(tmp, WORKDIRS_FILE);
+    return { ok: true };
+  } catch (e) { return { ok: false, error: String((e && e.message) || e) }; }
+}
+
+function workdirAudit(rec) {
+  try {
+    fs.mkdirSync(STATE_DIR, { recursive: true });
+    fs.appendFileSync(WORKDIR_AUDIT, `${JSON.stringify({ at: new Date().toISOString(), ...rec })}\n`, 'utf8');
+  } catch { /* 审计失败不影响主流程 */ }
+}
+
+/**
+ * 名字 → 绝对路径；**越界一律拒绝**。
+ * 先按字符白名单挡掉 .. 与分隔符，再用 path.resolve 校验前缀（双保险）。
+ */
+export function resolveWorkdir(name) {
+  const raw = String(name || '').trim();
+  if (!raw) return { ok: false, code: 'bad_name', error: '工作文件夹名不能为空' };
+  if (!/^[A-Za-z0-9._-]+$/.test(raw) || raw === '.' || raw === '..' || raw.includes('..')) {
+    return { ok: false, code: 'bad_name', error: `工作文件夹名非法（只允许字母数字._-，且不得含 ..）：${raw}` };
+  }
+  const abs = path.resolve(AGENTS_DIR, raw);
+  const prefix = AGENTS_DIR.endsWith(path.sep) ? AGENTS_DIR : AGENTS_DIR + path.sep;
+  if (abs !== AGENTS_DIR && !abs.startsWith(prefix)) {
+    return { ok: false, code: 'path_escape', error: `拒绝：路径越界（必须在 ${AGENTS_DIR} 下）` };
+  }
+  return { ok: true, abs, name: raw };
+}
+
+function dirStats(abs) {
+  try {
+    if (!fs.existsSync(abs)) return { exists: false, empty: true, files: 0 };
+    const entries = fs.readdirSync(abs);
+    let files = 0;
+    const walk = (p) => entriesWalk(p);
+    function entriesWalk(p) {
+      for (const e of fs.readdirSync(p, { withFileTypes: true })) {
+        const q = path.join(p, e.name);
+        if (e.isDirectory()) entriesWalk(q); else files += 1;
+      }
+    }
+    if (entries.length) walk(abs);
+    return { exists: true, empty: entries.length === 0, files };
+  } catch { return { exists: false, empty: true, files: 0 }; }
+}
+
+// ── 工作文件夹（task_workdir，2026-12-05）────────────────────────────────
+
 export function apply(ctx, config = {}) {
   activeCtx = ctx;
+
+  // ── 身份提示词注入（启动快照语义：改了设置必须重启 DSH 才生效）──
+  for (const [sid, text] of buildIdentitySnapshot()) BOOT_IDENTITY.set(sid, text);
+  ctx.effect(() => (typeof ctx.on === 'function' ? ctx.on('agent/created', (payload) => {
+    try {
+      const agent = payload && payload.agent;
+      if (!agent || !agent.id) return;
+      const agentId = String(agent.id);
+      const sp = agent.ctx && typeof agent.ctx.get === 'function' ? agent.ctx.get('systemPrompt') : undefined;
+      if (!sp || typeof sp.context !== 'function') return;
+      // 名字用 task-manage-identity，避免与其它插件的 session-identity 撞名
+      const dispose = sp.context({
+        name: 'task-manage-identity',
+        order: 10,
+        // 空串 = 本会话不注入；契约要求每次返回 string，不能返回 undefined
+        text: () => BOOT_IDENTITY.get(agentId) ?? '',
+      });
+      if (typeof dispose === 'function') ctx.effect?.(() => dispose, 'dsh-task-manage: identity context');
+    } catch { /* 身份注入失败不能影响任务工具 */ }
+  }) : () => {}), 'dsh-task-manage: identity injection');
   // ── 任务维持（keepAlive）：管理员建任务后自动把 Worker 唤醒到 ack/推进为止 ──
   const KA = {
     enabled: resolveKeepAlive(config),   // 默认开（2026-12-04 用户定）
     maxRetries: Number.isFinite(Number(config.maxRetries)) ? Number(config.maxRetries) : 10,
     gapMs: Number.isFinite(Number(config.gapMs)) ? Number(config.gapMs) : 60000,   // 2026-12-05 用户定：60s
   };
+  /** 谁算 PM / Approver：管理员名单或身份设置里的 approver/manager。 */
+  const isPMOrApprover = (actor) => {
+    try {
+      if (adminList().includes(actor)) return true;
+      const parsed = JSON.parse(fs.readFileSync(path.join(DSH_HOME, 'session-settings', actor + '.json'), 'utf8'));
+      const id = String((parsed && parsed.identity) || '');
+      return id === 'approver' || id === 'manager';
+    } catch { return false; }
+  };
+  const plain = (v) => JSON.parse(JSON.stringify(v));
+
+  const defWorkdir = {
+    name: 'task_workdir',
+    description: 'Manage worker work folders under agents/ (PM only): create / bind / transfer / delete / list. Names are folder names; paths never escape agents/.',
+    parameters: {
+      type: 'object', additionalProperties: false,
+      properties: {
+        action: { type: 'string', enum: ['create', 'bind', 'transfer', 'delete', 'list'], description: '要执行的动作' },
+        name: { type: 'string', description: '工作文件夹名（create/bind/delete 必填）' },
+        session: { type: 'string', description: 'bind：绑给哪个会话' },
+        from: { type: 'string', description: 'transfer：原文件夹名' },
+        to: { type: 'string', description: 'transfer：目标文件夹名' },
+        force: { type: 'boolean', description: 'delete：目录非空时是否递归删除' },
+        task: { type: 'string', description: 'list：可选，只列某任务相关的（展示用）' },
+      },
+      required: ['action'],
+    },
+    output: { schema: { type: 'object', additionalProperties: true }, render: (_a, v) => [{ type: 'text', text: typeof v?.text === 'string' ? v.text : JSON.stringify(v) }] },
+    async execute(args, exec) {
+      const actor = String((exec && exec.agent && exec.agent.id) || '');
+      if (!actor) return { ok: false, text: '拿不到调用者会话 id，拒绝执行' };
+      if (!isPMOrApprover(actor)) return { ok: false, text: 'action 不合法' };
+      const action = String((args && args.action) || '');
+
+      if (action === 'list') {
+        const db = loadWorkdirs();
+        const rows = [];
+        try {
+          fs.mkdirSync(AGENTS_DIR, { recursive: true });
+          for (const e of fs.readdirSync(AGENTS_DIR, { withFileTypes: true })) {
+            if (!e.isDirectory()) continue;
+            const abs = path.join(AGENTS_DIR, e.name);
+            const st = dirStats(abs);
+            rows.push({ name: e.name, session: (db.items[e.name] || {}).session || null, empty: st.empty, files: st.files, path: abs });
+          }
+        } catch { /* 目录不可读就当空 */ }
+        return plain({ ok: true, count: rows.length, items: rows, text: rows.length ? rows.map((r) => r.name + '｜' + (r.session || '未绑定') + '｜' + (r.empty ? '空' : r.files + ' 个文件')).join('\n') : '还没有工作文件夹' });
+      }
+
+      if (action === 'create') {
+        const r = resolveWorkdir(args && args.name);
+        if (!r.ok) return { ok: false, code: r.code, text: r.error };
+        if (fs.existsSync(r.abs)) return { ok: false, code: 'exists', text: '已存在同名工作文件夹：' + r.name };
+        try { fs.mkdirSync(r.abs, { recursive: true }); } catch (e) { return { ok: false, code: 'create_failed', text: '建目录失败：' + (e && e.message ? e.message : String(e)) }; }
+        const db = loadWorkdirs();
+        db.items[r.name] = { session: null, createdAt: Date.now(), boundAt: null };
+        const w = saveWorkdirs(db);
+        if (!w.ok) return { ok: false, code: 'save_failed', text: '写 workdirs.json 失败：' + w.error };
+        workdirAudit({ actor, action, target: r.name, detail: { path: r.abs } });
+        return plain({ ok: true, name: r.name, path: r.abs, text: '已建 ' + r.abs });
+      }
+
+      if (action === 'bind') {
+        const r = resolveWorkdir(args && args.name);
+        if (!r.ok) return { ok: false, code: r.code, text: r.error };
+        const session = String((args && args.session) || '').trim();
+        if (!session) return { ok: false, code: 'bad_session', text: 'bind 需要 session（worker 会话 id）' };
+        const db = loadWorkdirs();
+        const cur = db.items[r.name];
+        if (!cur) return { ok: false, code: 'not_found', text: '没有这个工作文件夹：' + r.name };
+        if (cur.session && cur.session !== session) {
+          return { ok: false, code: 'already_bound', text: r.name + ' 已绑给 ' + cur.session + '；要改派请用 transfer' };
+        }
+        const occupied = Object.entries(db.items).find(([n, v]) => n !== r.name && v && v.session === session);
+        if (occupied) return { ok: false, code: 'session_taken', text: session + ' 已绑在 ' + occupied[0] + '；一个会话只能绑一个工作文件夹' };
+        cur.session = session;
+        cur.boundAt = Date.now();
+        const w = saveWorkdirs(db);
+        if (!w.ok) return { ok: false, code: 'save_failed', text: '写 workdirs.json 失败：' + w.error };
+        workdirAudit({ actor, action, target: r.name, detail: { session } });
+        return plain({ ok: true, name: r.name, session, path: r.abs, text: '已把 ' + r.name + ' 绑给 ' + session });
+      }
+
+      if (action === 'transfer') {
+        const from = resolveWorkdir(args && args.from);
+        const to = resolveWorkdir(args && args.to);
+        if (!from.ok) return { ok: false, code: from.code, text: from.error };
+        if (!to.ok) return { ok: false, code: to.code, text: to.error };
+        const db = loadWorkdirs();
+        const a = db.items[from.name];
+        const b = db.items[to.name];
+        if (!a) return { ok: false, code: 'not_found', text: '没有这个工作文件夹：' + from.name };
+        if (!b) return { ok: false, code: 'not_found', text: '没有这个工作文件夹：' + to.name };
+        if (!a.session) return { ok: false, code: 'not_bound', text: from.name + ' 未绑定任何会话，无从改派' };
+        if (b.session) return { ok: false, code: 'already_bound', text: to.name + ' 已绑给 ' + b.session + '，不能接收改派' };
+        const session = a.session;
+        b.session = session;
+        b.boundAt = Date.now();
+        a.session = null;
+        a.boundAt = null;
+        const w = saveWorkdirs(db);
+        if (!w.ok) return { ok: false, code: 'save_failed', text: '写 workdirs.json 失败：' + w.error };
+        workdirAudit({ actor, action, target: from.name + '->' + to.name, detail: { session } });
+        return plain({ ok: true, from: from.name, to: to.name, session, text: '已把 ' + session + ' 从 ' + from.name + ' 改派到 ' + to.name });
+      }
+
+      if (action === 'delete') {
+        const r = resolveWorkdir(args && args.name);
+        if (!r.ok) return { ok: false, code: r.code, text: r.error };
+        const st = dirStats(r.abs);
+        if (!st.exists) return { ok: false, code: 'not_found', text: '没有这个工作文件夹：' + r.name };
+        const force = args && args.force === true;
+        if (!st.empty && !force) {
+          return { ok: false, code: 'not_empty', text: '拒绝删除：' + r.name + ' 里还有 ' + st.files + ' 个文件（要强删请带 force:true）' };
+        }
+        try { fs.rmSync(r.abs, { recursive: true, force: true }); } catch (e) { return { ok: false, code: 'delete_failed', text: '删除失败：' + (e && e.message ? e.message : String(e)) }; }
+        const db = loadWorkdirs();
+        delete db.items[r.name];
+        const w = saveWorkdirs(db);
+        if (!w.ok) return { ok: false, code: 'save_failed', text: '写 workdirs.json 失败：' + w.error };
+        workdirAudit({ actor, action, target: r.name, detail: { files: st.files, force } });
+        return plain({ ok: true, name: r.name, files: st.files, forced: force, text: '已删除 ' + r.name + '（' + st.files + ' 个文件' + (force ? '，强制' : '') + '）' });
+      }
+
+      return { ok: false, text: '未知动作 ' + action };
+    },
+  };
+
   const defTaskStop = {
     name: 'task_stop',
     description: 'Stop the workers of one task (interrupt their current turns) and freeze keep-alive. Manager only.',
@@ -1194,7 +1463,7 @@ export function apply(ctx, config = {}) {
     },
   });
 
-  const NEW_DEFS = [defManage, defWorker, defRound, defBoard, defRepo];
+  const NEW_DEFS = [defManage, defWorker, defRound, defBoard, defRepo, defWorkdir];
   const newDefsByName = Object.fromEntries(NEW_DEFS.map((d) => [d.name, d]));
 
   const ALIAS_DEFS = [
@@ -1258,6 +1527,12 @@ export function apply(ctx, config = {}) {
 
 /** 供自测复用（不依赖 ctx） */
 export const _internals = { TOOLS, load, save, STATE_FILE, newTask, statusLine, buildInboxMessage };
+
+/** 身份注入相关的自测入口 */
+export const _identity = { BOOT_IDENTITY, IDENTITY_DEFAULTS, readIdentitySettings, identityTextFor, buildIdentitySnapshot, IDENTITY_SETTINGS_DIR };
+
+
+
 
 
 
