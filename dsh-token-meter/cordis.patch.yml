@@ -1,0 +1,19 @@
+- insert:
+    - id: dsh-token-meter
+      name: '@local/dsh-token-meter'
+      config:
+        prices:
+          # DeepSeek 官方价（https://api-docs.deepseek.com/zh-cn/quick_start/pricing）
+          # 单位：元 / 百万 token。高峰 = 周一至周五 09:00-12:00、14:00-18:00（北京时间），
+          # 其余时段（含周末）为空闲，空闲价是高峰的一半。
+          deepseek-flash:
+            peak:    { in: 2.0, out: 8.0,  cacheRead: 0.04 }
+            offpeak: { in: 1.0, out: 4.0,  cacheRead: 0.02 }
+          deepseek-v4-pro:
+            peak:    { in: 9.0, out: 27.0, cacheRead: 0.30 }
+            offpeak: { in: 4.5, out: 13.5, cacheRead: 0.15 }
+          # 旧模型名：请求实际由 V4.1-Flash 提供服务，按 Flash 计费
+          deepseek-chat:      { in: 2.0, out: 8.0,  cacheRead: 0.04 }
+          deepseek-v4-flash:  { in: 2.0, out: 8.0,  cacheRead: 0.04 }
+          claude-sonnet-5:    { in: 20.0, out: 100.0, cacheRead: 2.0 }
+        calibrateProvider: hapiopen
