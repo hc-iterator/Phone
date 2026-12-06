@@ -2,7 +2,7 @@
   "name": "@local/dsh-task-manage",
   "version": "0.1.0",
   "private": true,
-  "description": "任务卡（九个字段）以及手稿 V1.6 定义的 Manager/Worker/Tester 状态机。",
+  "description": "任务卡（九个字段）+ Manager/Worker/Tester 状态机；对外是 task_manage/task_worker/task_round/task_board/task_repo 五个行动路由工具（旧 task_* 名保留为兼容别名，任务定位参数统一为 name）。",
   "type": "module",
   "exports": {
     ".": "./index.js",
