@@ -100,8 +100,13 @@
             config:
               - id: tool-subagent-control
                 name: '@deepseek-ai/dsh-tool-subagent-control'
-              - id: tool-subagent-list-agents
-                name: '@deepseek-ai/dsh-tool-subagent-control/list-agents'
+              # 2026-12-05：DSH 0.2.2 把 list-agents 并进了主包
+              #   （dsh-tool-subagent-control/lib/index.js 里的 lib/types/list-agents.js，
+              #    工具名从 list-agents 改为 list_agents），
+              #   同时移除了 './list-agents' 子路径导出。
+              # 保留这条会让模块解析失败，导致整个 preset-pico 挂载失败
+              # ——症状是「所有 Pico 全能模式会话不可用」（standard/ptc 正常）。
+              # 能力仍在：主包 entry（tool-subagent-control）已经提供 list_agents。
               - id: tool-subagent
                 name: '@deepseek-ai/dsh-tool-subagent'
                 config:
@@ -195,13 +200,3 @@
               python: C:\Users\Rain\.pico-sdk\python\3.12.15\python.exe
               # 2026-10-18：让 pico_git 用工作区内那份 token（沙箱里读不到  外的东西更方便）
               gitTokenFile: C:\Users\Chen\Desktop\Pico\PicoPhone\dsh-plugins\.certs\git-token
-          # 2026-11-28：本机插件试用批次（不是 bundle，只能靠预设行挂载）。
-          # 验完决定去留：留着就补说明，不用就整行删掉。
-          - id: working-state
-            name: '@local/dsh-working-state'
-          - id: blank-reaper
-            name: '@local/dsh-blank-reaper'
-          - id: timer
-            name: '@local/dsh-timer'
-          - id: search
-            name: '@local/dsh-search'

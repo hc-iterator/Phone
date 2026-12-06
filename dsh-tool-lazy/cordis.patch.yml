@@ -1,0 +1,3 @@
+- insert:
+    - id: tool-lazy
+      name: '@local/dsh-tool-lazy'

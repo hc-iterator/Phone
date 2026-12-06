@@ -47,3 +47,11 @@
 - 别的虚拟桌面上的窗口是 **cloaked** 的：`gui_capture` 会**直接拒绝**，不会返回桌面壁纸冒充成功。
 - WinUI3 的 `PrintWindow` 会返回**旧帧**：`gui_verify` 在窗口为前台时改用屏幕截取。
 - 虚拟屏不要频繁插拔：每插一次 Windows 会重排所有窗口。
+
+## 安装
+
+```powershell
+plugin_manager install_bundle "C:\Users\Chen\Desktop\Pico\PicoPhone\dsh-plugins\dsh-gui"
+```
+
+装完**重启 DSH** 才生效（插件模块是进程级缓存）。也可以跑 `pwsh -File dsh-plugins\install.ps1 -Plugins dsh-gui` 一次装好 junction 与挂载行。

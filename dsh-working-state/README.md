@@ -77,3 +77,11 @@ node selftest.mjs      →  SELFTEST=PASS（9 组 26 项）
 - `ws_list` 的"所有会话"依赖 `sessionController.list()`；拿不到时只列本地打过角色的记录（不虚构会话）。
 - 角色只存在本插件里，**不改变任何实际权限**；真正的权限闸门仍然是 `dsh-admin-gate`。
 - `public` 只是"给 worker 看"的可见性开关，不是安全边界。
+
+## 安装
+
+```powershell
+plugin_manager install_bundle "C:\Users\Chen\Desktop\Pico\PicoPhone\dsh-plugins\dsh-working-state"
+```
+
+装完**重启 DSH** 才生效（插件模块是进程级缓存）。也可以跑 `pwsh -File dsh-plugins\install.ps1 -Plugins dsh-working-state` 一次装好 junction 与挂载行。

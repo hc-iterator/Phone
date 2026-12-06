@@ -2,8 +2,20 @@
   "name": "@local/dsh-working-state",
   "version": "0.1.0",
   "private": true,
-  "description": "Global working mode (local/wechat/away) plus a per-session role registry (manager/worker/other), exposed as four tools",
+  "description": "全局工作模式（本地/微信/离开）加每个会话的角色登记表（经理/工人/其他），以四个工具对外提供。",
   "type": "module",
-  "exports": { ".": "./index.js", "./package.json": "./package.json" },
-  "files": ["index.js", "README.md", "selftest.mjs"]
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "README.md",
+    "selftest.mjs"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
 }

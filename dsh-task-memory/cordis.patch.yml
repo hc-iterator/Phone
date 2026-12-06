@@ -1,0 +1,7 @@
+- insert:
+    - id: dsh-task-memory
+      name: '@local/dsh-task-memory'
+      config:
+        requireActiveTask: false
+        maxClosedCards: 5
+        cardMaxTokens: 200

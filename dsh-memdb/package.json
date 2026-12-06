@@ -2,8 +2,19 @@
   "name": "@local/dsh-memdb",
   "version": "0.1.0",
   "private": true,
-  "description": "Memory DB v0: event timeline (decision/milestone/incident/preference/todo) + single-row user profile, sharing the same SQLite file as dsh-projectdb.",
+  "description": "记忆库 v0：事件时间线（决定/里程碑/事故/偏好/待办）加单行用户画像，与 dsh-projectdb 共用一个 SQLite 文件。",
   "type": "module",
-  "exports": { ".": "./index.js", "./package.json": "./package.json" },
-  "files": ["index.js", "README.md"]
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
 }

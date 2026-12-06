@@ -10,6 +10,23 @@
  *   guard(guard): () => void —— 通过 agent.ctx 注册则只作用于该 agent（用来观察"这组工具最近有没有被用"）。
  */
 export const inject = ['tools'];
+// ── 插件页配置（Config schema）─────────────────────────────────────────────
+// 工作区插件不在 dsh 的 node_modules 里，裸包名 @deepseek-ai/schemastery 解析不到，
+// 所以按 dsh 安装位置用绝对 file:// 动态导入；解析失败就退化成"没有 schema"（插件照常运行）。
+const __schema = await (async () => {
+  const appData = process.env.APPDATA || '';
+  if (!appData) return null;
+  const file = appData + '/npm/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/schemastery/lib/index.mjs';
+  try { return (await import('file:///' + file.replace(/\\/g, '/'))).default; } catch { return null; }
+})();
+export const Config = __schema ? __schema.object({
+  idleMs: __schema.number().default(10 * 60 * 1000)
+    .description('工具组多久没被调用就自动卸载（毫秒）。调小回收更快，但会频繁重新加载。'),
+  maxAgeMs: __schema.number().default(60 * 60 * 1000)
+    .description('工具组最长存活时间（毫秒），到点强制回收；防止某组一直被调用而永不卸载。'),
+  sweepMs: __schema.number().default(30 * 1000)
+    .description('后台扫描间隔（毫秒）：多久检查一次有没有该回收的工具组。'),
+}) : undefined;
 
 /** 组定义：key → { prefix, label }。label 就是目录里那句中文描述。 */
 const GROUPS = {
@@ -41,6 +58,7 @@ const GROUPS = {
   admin: { prefix: 'pm_', label: '管理员：任命、撤销、查询' },
   ws: { prefix: 'ws_', label: '工作状态：模式与角色' },
   gate: { prefix: 'gate_', label: '危险操作闸门：申请、决定、状态' },
+  wechat: { names: ['notify_wechat', 'send_to_wechat', 'session_control', 'model_control'], label: '微信与渠道：推送、发文件、切会话、换模型' },
 };
 const GROUP_KEYS = Object.keys(GROUPS);
 const CATALOG_KEYS = GROUP_KEYS.filter((k) => k !== 'probe');
@@ -66,6 +84,8 @@ function visibleNames(ctx, agent) {
 function namesOfGroup(names, key) {
   const g = GROUPS[key];
   if (g === void 0) return [];
+  // 2026-11-20：显式名单组（names: [...]）优先——微信那 4 个工具名字毫无共同前缀，只能点名。
+  if (Array.isArray(g.names)) return names.filter((n) => g.names.includes(n));
   const byPrefix = names.filter((n) => n.startsWith(g.prefix));
   // 没有 match 的组按前缀整体归属；有 match 的组再用关键字细分（REA 未实装时关键字是预估，需校准）
   return g.match === void 0 ? byPrefix : byPrefix.filter((n) => g.match.test(n));

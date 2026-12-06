@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Give the agent a reliable way to restart DSH, and report completion afterwards.",
+  "description": "给 Agent 一个可靠的重启 DSH 的途径，并在重启完成后回报结果。",
   "exports": {
     ".": "./index.js",
     "./package.json": "./package.json"
@@ -15,6 +15,6 @@
   },
   "meta": {
     "title": "DSH Restart",
-    "description": "让 Agent 可靠地重启 DSH，并在重启后回报结果。"
+    "description": "给 Agent 一个可靠的重启 DSH 的途径，并在重启完成后回报结果。"
   }
 }

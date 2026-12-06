@@ -1,0 +1,3 @@
+- insert:
+    - id: dsh-working-state
+      name: '@local/dsh-working-state'

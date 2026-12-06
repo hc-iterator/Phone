@@ -40,6 +40,58 @@ import { fileURLToPath } from 'node:url';
 export const name = 'dsh-picophone';
 export const inject = ['tools'];
 
+// ── 插件页配置（Config schema）：镜像 DEFAULTS，键与默认值逐项一致 ────────────
+// 只放"改了就真生效"的项；root/repo/tempRoot/lockPath/git* /trustDir 这些留空即自动推导的
+// 路径项故意不暴露（在界面上填错会把整个台架指到空气）。devices 含各板序列号，也留给 patch。
+// 工作区插件不在 dsh 的 node_modules 里，裸包名 @deepseek-ai/schemastery 解析不到，
+// 所以按 dsh 安装位置用绝对 file:// 动态导入；解析失败就退化成"没有 schema"（插件照常运行）。
+const __schema = await (async () => {
+  const appData = process.env.APPDATA || '';
+  if (!appData) return null;
+  const file = appData + '/npm/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/schemastery/lib/index.mjs';
+  try { return (await import('file:///' + file.replace(/\\/g, '/'))).default; } catch { return null; }
+})();
+export const Config = __schema ? __schema.object({
+  python: __schema.string().default('python')
+    .description('跑 python 类脚本用的解释器名（在 PATH 上找）。'),
+  powershell: __schema.string().default('pwsh')
+    .description('跑 .ps1 用的 PowerShell 可执行名（默认 pwsh，不是 Windows PowerShell）。'),
+  timeoutMs: __schema.number().default(900000)
+    .description('长命令（构建 / 烧写）的超时毫秒数。'),
+  shortTimeoutMs: __schema.number().default(120000)
+    .description('短命令（查状态 / 列目录）的超时毫秒数。'),
+  maxOutputChars: __schema.number().default(14000)
+    .description('单次命令回给模型的输出上限（字符），超出只留尾部。'),
+  extraPath: __schema.array(__schema.string()).default([])
+    .description('额外注入子进程 PATH 的目录；留空 = 自动探测 ~\\.pico-sdk 下的工具链。'),
+  toolVersions: __schema.dict(__schema.string()).default({
+    cmake: 'v3.31.5',
+    ninja: 'v1.12.1',
+    toolchain: '15_2_Rel1',
+    picotool: '2.3.0',
+    openocd: '0.12.0+dev',
+  })
+    .description('自动探测工具链时优先挑的版本；其它版本按名称倒序排在后面。'),
+  lockStaleMs: __schema.number().default(600000)
+    .description('台架锁超过这么久（毫秒）就视为失效，可被强行夺取。'),
+  profileName: __schema.string().default('')
+    .description('DSH profile 名：Host 里探不到时手填这个口子（主要用于跨会话状态目录）。'),
+  sessionIdleMs: __schema.number().default(120000)
+    .description('串口常驻会话空闲多久（毫秒）自动关闭并释放台架锁。'),
+  sessionOpenTimeoutMs: __schema.number().default(20000)
+    .description('打开串口的最长等待（毫秒）。'),
+  serialKeep: __schema.number().default(20)
+    .description('自动落盘的串口抓包最多保留几份（只清理 picophone_serial_*.txt）。'),
+  boardIds: __schema.dict(__schema.string()).default({ dut: 'RP2350', probe: 'RPI-RP2', sampler: 'RPI-RP2' })
+    .description('各板 BOOTSEL 引导盘的身份标识：烧写前用来核对卷标，防烧错板。'),
+  allowExec: __schema.array(__schema.string()).default([
+    'cmake', 'ninja', 'git', 'picotool', 'openocd', 'python', 'py',
+    'arm-none-eabi-gcc', 'arm-none-eabi-g++', 'arm-none-eabi-objdump', 'arm-none-eabi-objcopy',
+    'arm-none-eabi-nm', 'arm-none-eabi-size', 'vswhere', 'msbuild', 'node',
+  ])
+    .description('pico_exec 的白名单：只放构建/调试链，不放 shell（要跑脚本请走 pico_run）。'),
+}) : undefined;
+
 const DEFAULTS = {
   // 本机适配（2026-10-25）：环境变量 > 作者路径（存在才用）> 从本文件位置退两级推导。
   // 只留写死值的话，换一台机器就整个台架不可用（root 不存在，工具全部指向空气）。

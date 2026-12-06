@@ -2,8 +2,19 @@
   "name": "@local/dsh-memory",
   "version": "0.1.0",
   "private": true,
-  "description": "Two long-term stores: tiny injected user profile (<=400 chars) + per-workspace precise project facts",
+  "description": "两个长期存储：极短的用户画像（不超过 400 字，会注入上下文），以及按工作区存放的精确项目事实。",
   "type": "module",
-  "exports": { ".": "./index.js", "./package.json": "./package.json" },
-  "files": ["index.js", "README.md"]
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
 }

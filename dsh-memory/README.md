@@ -46,3 +46,11 @@
 2. 兜底：扫 `sessions/<--路径编码-->/session-<uuid>`，目录名解码时**盘符要补冒号**
    （`C-Users-...` → `C:\Users\...`）。
 3. 会话目录名带 `session-` 前缀，而 `exec.agent.id` 也带；两种形式都要认。
+
+## 安装
+
+```powershell
+plugin_manager install_bundle "C:\Users\Chen\Desktop\Pico\PicoPhone\dsh-plugins\dsh-memory"
+```
+
+装完**重启 DSH** 才生效（插件模块是进程级缓存）。也可以跑 `pwsh -File dsh-plugins\install.ps1 -Plugins dsh-memory` 一次装好 junction 与挂载行。

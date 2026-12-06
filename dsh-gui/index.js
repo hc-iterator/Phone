@@ -761,6 +761,20 @@ function buildToolDefinitions(cfg) {
 // 2026-11-04 修：缺这一行 ⇒ 预设挂载失败 ⇒ 所有含 gui 行的会话都无法 resume。
 export const inject = ['tools'];
 
+// ── 插件页配置（Config schema）─────────────────────────────────────────────
+// 工作区插件不在 dsh 的 node_modules 里，裸包名 @deepseek-ai/schemastery 解析不到，
+// 所以按 dsh 安装位置用绝对 file:// 动态导入；解析失败就退化成"没有 schema"（插件照常运行）。
+const __schema = await (async () => {
+  const appData = process.env.APPDATA || '';
+  if (!appData) return null;
+  const file = appData + '/npm/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/schemastery/lib/index.mjs';
+  try { return (await import('file:///' + file.replace(/\\/g, '/'))).default; } catch { return null; }
+})();
+export const Config = __schema ? __schema.object({
+  repo: __schema.string().default('')
+    .description('图形化脚本所在的仓库根（读 <repo>/tools/gui）。留空 = 自动定位到 dsh-plugins 同级的 DeepSeekCode。'),
+}) : undefined;
+
 export async function apply(ctx, rawConfig) {
   const cfg = resolveConfig(rawConfig);
   for (const definition of buildToolDefinitions(cfg)) {

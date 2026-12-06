@@ -1,4 +1,6 @@
 - insert:
     - id: dsh-admin-gate
       name: '@local/dsh-admin-gate'
-      config: {}
+      config:
+        legacyGateTools: false
+

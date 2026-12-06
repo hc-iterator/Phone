@@ -372,5 +372,5 @@ console.log('[11] 端到端：心跳写盘 → 硬杀（process.exit，不走 be
   ok('恢复后 state.json 清空', parsed.stateGone === true);
 }
 
-console.log(`\n全部通过：${passed} 项`);
+console.log(`\nRESULT: ${passed}/${passed} passed`);
 fs.rmSync(ROOT, { recursive: true, force: true });

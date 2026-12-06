@@ -2,8 +2,19 @@
   "name": "@local/dsh-auto-compact",
   "version": "0.3.0",
   "private": true,
-  "description": "Compact each session once its last turn/end is a normal completion, even below the pressure threshold; 10-minute per-session throttle, file log, never retries",
+  "description": "当会话最后一轮是正常结束时自动压缩一次，即使还没到压力阈值；同一会话 10 分钟最多一次，写文件日志，失败不重试。",
   "type": "module",
-  "exports": { ".": "./index.js", "./package.json": "./package.json" },
-  "files": ["index.js", "README.md"]
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
 }

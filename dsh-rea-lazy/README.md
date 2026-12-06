@@ -28,3 +28,11 @@
 node --check index.js
 node smoke-test.mjs   # 离线（假 MCP 客户端）：幂等/引用计数/回收/单工具加载
 ```
+
+## 安装
+
+```powershell
+plugin_manager install_bundle "C:\Users\Chen\Desktop\Pico\PicoPhone\dsh-plugins\dsh-rea-lazy"
+```
+
+装完**重启 DSH** 才生效（插件模块是进程级缓存）。也可以跑 `pwsh -File dsh-plugins\install.ps1 -Plugins dsh-rea-lazy` 一次装好 junction 与挂载行。

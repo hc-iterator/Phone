@@ -1,4 +1,14 @@
 - insert:
     - id: agent-bus
       name: '@local/dsh-agent-bus'
-      config: {}
+      config:
+        # 轮末 ack 强制执行：默认关（先不打扰 Worker）。
+        # 打开后：回合结束（停手）时若本回合没调用过 report_ack，就唤醒一次并念固定提示，
+        # **直到 ack 为止**——发过 agent_send/cmd_reply 不算 ack。
+        ackEnforce: false
+        # 唤醒上限（默认 10）；到上限才 giveUp，并在 Manager 侧留一条短台账。
+        maxAckRetries: 10
+        # agent_stop 的权限名单：admins（上一项读 pm/state.json）之外，
+        # 还可以显式指定哪些会话算 manager / approver。
+        managerSessions: []
+        approverSessions: []

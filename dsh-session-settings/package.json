@@ -1,0 +1,32 @@
+{
+  "name": "dsh-session-settings",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "会话设置页（从 dsh-admin-gate 拆出）：网页 UI + 读写 %DSH_HOME%/session-settings/<sessionId>.json，不含任何权限逻辑。",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-ui-workspace"
+      ]
+    }
+  },
+  "meta": {
+    "title": "DSH Session Settings",
+    "description": "会话设置页：身份提示词、子智能体、网页搜索、Agent 循环、终端等会话级覆盖。"
+  },
+  "engines": {
+    "dsh": ">=0.2.2-rc.5 <0.3"
+  }
+}

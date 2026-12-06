@@ -26,9 +26,183 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { zstdDecompressSync } from 'node:zlib';
+import { AckLedger, FIXED_ACK_PROMPT, shouldTrackAck, canStopTask } from './lib/ack.js';
 
 export const name = '@local/dsh-agent-bus';
+/*
+ * V1.3 起额外读 `agents`（取每个会话的 session，用来观察回合结束）与 `sessions`（会话事件广播）。
+ * 两者都是可选能力：取不到时 V1.2 的 agent_send / agent_broadcast 行为不变，只是少了自动转发。
+ */
 export const inject = ['tools'];
+
+/**
+ * V1.3：等待策略。
+ *
+ * 手稿写"发送者默认等待，依旧 3 + 10"，此处按「先等 3 秒，未完成再续 10 秒」实现，总上限 13 秒。
+ * 3 秒内的回话是同步式交互；超过 3 秒仍未回，续到 13 秒再判超时，避免把慢工具当成失败。
+ */
+export const WAIT_PHASES_MS = [3_000, 10_000];
+export const WAIT_TOTAL_MS = WAIT_PHASES_MS.reduce((a, b) => a + b, 0);
+
+/** 未完成的默认值：Agent 没声明「期待回话」时按未完成算（否则会凭空多发一次转圈）。 */
+export const DEFAULT_EXPECTS_REPLY = false;
+
+/** 自动转发出去的正文长度上限：信封本身也占额度，所以比 MAX_BODY 小。 */
+const AUTO_REPLY_MAX = 380;
+
+/**
+ * 一轮 Agent 输出里"有没有真的在等对方"的判定依据。
+ *
+ * 只看工具调用：调了 agent_send / 指令发送 / 指令回复 的回合，说明这个 Agent 自己开了回话链，
+ * 插件就不该再替它转一次——那正是用户说的"多绕一圈"。
+ */
+export const EXPLICIT_REPLY_TOOLS = new Set(['agent_send', 'agent_broadcast', 'cmd_send', 'cmd_reply']);
+
+/**
+ * 自动转发链的纯逻辑：A→B→C 的多跳记录、待回话查询、阻断判定。
+ *
+ * 从 apply() 里摘出来是为了能脱离 DSH 运行时单测——这一段是 V1.3 的核心，
+ * 也是唯一"错了会静默丢消息"的地方。
+ */
+export class AutoRelayChain {
+  /** hop 上限与 agent_send 共享：链路深度继续按 2 跳封顶。 */
+  constructor({ maxHop = MAX_HOP, now = () => Date.now() } = {}) {
+    this.maxHop = maxHop;
+    this.now = now;
+    /** token -> { from, to, hop, expectsReply, waiting, openedAt, pushed } */
+    this.pending = new Map();
+    /** sessionId -> token：该会话当前有一个由总线开启、还没闭合的回合。 */
+    this.openTurn = new Map();
+    this.counter = 0;
+  }
+
+  /** 开一条新链。返回 token。 */
+  open({ from, to, hop = 0, expectsReply = DEFAULT_EXPECTS_REPLY, waiting = true }) {
+    this.counter += 1;
+    const token = `relay-${this.counter}-${Math.random().toString(36).slice(2, 8)}`;
+    this.pending.set(token, {
+      token,
+      from: String(from),
+      to: String(to),
+      hop,
+      expectsReply: expectsReply === true,
+      waiting: waiting !== false,
+      openedAt: this.now(),
+      pushed: false,
+    });
+    this.openTurn.set(String(to), token);
+    return token;
+  }
+
+  /** 该会话是否正处在总线开启的回合里（用于判断这一条 assistant/message 是不是"被拉起后的直接输出"）。 */
+  tokenFor(sessionId) {
+    return this.openTurn.get(String(sessionId));
+  }
+
+  get(token) {
+    return this.pending.get(token);
+  }
+
+  /** 记下"已经把消息推给 B 了"：之后 B 的第一条真实输出才算 B 的回话。 */
+  markPushed(token) {
+    const entry = this.pending.get(token);
+    if (entry) entry.pushed = true;
+  }
+
+  /**
+   * 某会话的回合结束：把它的待办从「等待」状态摘掉。
+   *
+   * 回合结束本身就说明"此刻没有在等回话"，所以即使链路还挂在表里，也不能再往上游转发。
+   */
+  closeTurn(sessionId) {
+    const token = this.openTurn.get(String(sessionId));
+    if (token !== undefined) this.openTurn.delete(String(sessionId));
+    return token;
+  }
+
+  /**
+   * 自动转发判定（纯函数 + 记账）。
+   *
+   * @param {object} a
+   * @param {string} a.from 刚结束回合的会话（被拉起的那一方，手稿里的 B）
+   * @param {string} a.text 它这一轮的直接输出
+   * @param {boolean} a.usedExplicitTool 这一轮有没有调过显式回话工具
+   * @param {boolean} a.senderOpen 发起者此刻是否还有一个回合在跑
+   * @param {boolean} a.senderWaiting 发起者是否声明"等待"
+   * @returns {{action:'forward'|'suppress', reason:string, token?:string, to?:string, hop?:number, text?:string}}
+   */
+  decideAutoForward({ from, text, usedExplicitTool = false, senderOpen = false, senderWaiting = true }) {
+    const token = this.tokenFor(from);
+    if (token === undefined) return { action: 'suppress', reason: 'no-open-relay' };
+    const entry = this.pending.get(token);
+    if (entry === undefined || entry.pushed !== true) return { action: 'suppress', reason: 'not-pushed' };
+    if (usedExplicitTool) return { action: 'suppress', reason: 'explicit-tool-used' };
+    if (entry.expectsReply !== true) return { action: 'suppress', reason: 'expects-reply-false' };
+    if (entry.waiting !== true) return { action: 'suppress', reason: 'sender-not-waiting' };
+    if (senderWaiting !== true) return { action: 'suppress', reason: 'sender-closed' };
+    if (senderOpen !== true) return { action: 'suppress', reason: 'sender-closed' };
+    const body = String(text ?? '').trim();
+    if (!body) return { action: 'suppress', reason: 'empty-output' };
+    if (entry.hop + 2 > this.maxHop + 2) return { action: 'suppress', reason: 'hop-limit' };
+    const clipped = body.length > AUTO_REPLY_MAX ? `${body.slice(0, AUTO_REPLY_MAX - 1)}…` : body;
+    return { action: 'forward', reason: 'auto', token, to: entry.from, hop: entry.hop + 1, text: clipped };
+  }
+
+  /** 收尾：转发完了、或已被显式回话工具接管，就把链删掉，避免下一轮再转一次。 */
+  settle(token) {
+    const entry = this.pending.get(token);
+    if (entry === undefined) return;
+    this.pending.delete(token);
+    if (this.openTurn.get(entry.to) === token) this.openTurn.delete(entry.to);
+  }
+}
+
+// ── V1.3 新接口：指令发送 / 指令回复 ─────────────────────────────────────
+
+/** 群发结果的三类计数：通过（OK 接口 / 无链）· 有链（反向投递）· 有链且带文字。 */
+export function emptyTally() {
+  return { ok: 0, chained: 0, chainedWithText: 0 };
+}
+
+/** 汇总一句话：`n 个通过 / n 个有链 / n 个有链文字`。 */
+export function renderTally(tally) {
+  const t = tally || emptyTally();
+  return `${t.ok} 个通过 / ${t.chained} 个有链 / ${t.chainedWithText} 个有链文字`;
+}
+
+/**
+ * 一次回话该记进哪一格。
+ *
+ * 规则与手稿一致：只调 OK 接口 ⇒ 通过；反向投递且不带文字 ⇒ 有链；
+ * 反向投递且带文字 ⇒ 有链文字（同时也不再算"有链"，免得一封信计两遍）。
+ */
+export function classifyReply({ via, text }) {
+  const body = String(text ?? '').trim();
+  if (via === 'chain') return body ? 'chainedWithText' : 'chained';
+  if (body) return 'chainedWithText';
+  return 'ok';
+}
+
+/** 累加一格；返回同一个 tally，方便链式写。 */
+export function countReply(tally, { via, text }) {
+  const kind = classifyReply({ via, text });
+  const t = tally || emptyTally();
+  t[kind] += 1;
+  return t;
+}
+
+/**
+ * 等待窗口：先 3 秒，未完成再续 10 秒。
+ *
+ * 抽成纯函数是为了单测——超时分支是本插件最容易写错的一处。
+ * @param {number} elapsed 已等待的毫秒数
+ * @returns {{done:boolean, timeout:boolean, wait:number, phase:number}}
+ */
+export function waitDecision(elapsed) {
+  if (elapsed < WAIT_PHASES_MS[0]) return { done: false, timeout: false, wait: WAIT_PHASES_MS[0] - elapsed, phase: 1 };
+  if (elapsed < WAIT_TOTAL_MS) return { done: false, timeout: false, wait: WAIT_TOTAL_MS - elapsed, phase: 2 };
+  return { done: true, timeout: true, wait: 0, phase: 2 };
+}
 
 const DIR = path.join(os.tmpdir(), 'dsh_agent_bus');
 const LOG = path.join(DIR, 'bus.jsonl');
@@ -223,8 +397,158 @@ export function resolveBroadcastTargets(liveIds, rawTargets, { sender = '', incl
 }
 
 
-export function apply(ctx) {
+export function apply(ctx, config = {}) {
   ensureDir();
+  /** 轮末 ack 台账（默认 ackEnforce=false：只记账、不唤醒） */
+  const ack = new AckLedger(config);
+
+  /**
+   * V1.3 自动转发链：A→B 的待回话记录、B 的输出回流、阻断判定。
+   * （2026-12-04 误删过一次 —— 见下方 keepalive 迁移记录，恢复这三行。）
+   */
+  const chain = new AutoRelayChain();
+  /** 每个会话最近一轮里调用过的工具名，用来判断"它已经自己回话了"。 */
+  const turnTools = new Map();
+  /** 指令等待者：token -> resolve(tally)。 */
+  const instructionWaiters = new Map();
+  const isRunning = (sessionId) => {
+    try {
+      const agents = ctx.get ? ctx.get('agents') : undefined;
+      const agent = agents && typeof agents.get === 'function' ? agents.get(sessionId) : undefined;
+      if (!agent) return false;
+      const status = agent.status;
+      return status === undefined || status === 'running';
+    } catch { return false; }
+  };
+
+  /** 取某个会话的 Session 对象（观察回合结束要用），取不到返回 undefined。 */
+  const sessionOf = (sessionId) => {
+    try {
+      const agents = ctx.get ? ctx.get('agents') : undefined;
+      const agent = agents && typeof agents.get === 'function' ? agents.get(sessionId) : undefined;
+      return agent && agent.session ? agent.session : undefined;
+    } catch { return undefined; }
+  };
+
+  /**
+   * 一个会话的回合结束（turn/end 或会话事件流结束）时调用。
+   *
+   * 三件事：清掉该会话本轮的显式工具记录；把链上"等待中"的 B 摘掉；
+   * 若 B 是开着链的，重复一次自动转发判定（多数情况下回话在 assistant/message 已经转发过）。
+   */
+  const onTurnEnded = (sessionId, text = '', usedExplicitTool = false) => {
+    const record = turnTools.get(String(sessionId));
+    const usedTool = usedExplicitTool || (record !== undefined && [...record].some((n) => EXPLICIT_REPLY_TOOLS.has(n)));
+    turnTools.delete(String(sessionId));
+    const token = chain.tokenFor(sessionId);
+    if (token === undefined) return;
+    const entry = chain.get(token);
+    if (entry === undefined) return;
+    const decision = chain.decideAutoForward({
+      from: String(sessionId),
+      text,
+      usedExplicitTool: usedTool,
+      senderOpen: isRunning(entry.from),
+      senderWaiting: entry.waiting,
+    });
+    chain.settle(token);
+    if (decision.action === 'forward') {
+      const envelope = `【Agent 消息·reply】from ${sessionId}（自动转发·hop=${decision.hop}）\n${decision.text}`;
+      void deliverWithWake(decision.to, envelope, String(sessionId), 'steer');
+      audit({ ev: 'auto-forward', from: sessionId, to: decision.to, hop: decision.hop, ok: true, body: decision.text });
+    } else {
+      audit({ ev: 'auto-forward', from: sessionId, to: entry.from, ok: false, reason: decision.reason, body: String(text).slice(0, 80) });
+    }
+  };
+
+  /**
+   * 挂一个会话事件监听：B 的回合里每来一条 assistant/message 就判一次自动转发。
+   *
+   * 用 `session.on` 的 post-commit feed：事件已经在日志里，读它不会影响任何写入。
+   * 只挂上一次（每个会话一个标记），会话结束时摘掉。
+   */
+  const watched = new Set();
+  const watchSession = (sessionId) => {
+    const id = String(sessionId);
+    if (watched.has(id)) return;
+    const session = sessionOf(id);
+    if (!session || typeof session.on !== 'function') return;
+    watched.add(id);
+    try {
+      session.on('session/event', (ev) => {
+        try {
+          const type = ev && ev.type;
+          // 逐行定位（V1.3 排障）：只在开了 DSH_AGENT_BUS_TRACE 时打印，平时零开销，
+          // 免得每一帧都往 stderr 写一行。
+          const trace = (step, extra) => {
+            if (process.env.DSH_AGENT_BUS_TRACE === '1') {
+              try { console.error(`[bus-trace] ${id} type=${String(type)} ${step}${extra ? ` ${extra}` : ''}`); } catch {}
+            }
+          };
+          trace('enter');
+          if (type === 'tool/call') {
+            const set = turnTools.get(id) ?? new Set();
+            set.add(String(ev.data?.name ?? ''));
+            turnTools.set(id, set);
+            trace('tool-recorded', String(ev.data?.name ?? ''));
+            return;
+          }
+          if (type === 'assistant/message') {
+            const token = chain.tokenFor(id);
+            trace('chain-token', String(token));
+            if (token === undefined) return;
+            const entry = chain.get(token);
+            trace('chain-entry', entry === undefined ? 'undefined' : `expectsReply=${entry.expectsReply} waiting=${entry.waiting} pushed=${entry.pushed}`);
+            if (entry === undefined) return;
+            const recorded = turnTools.get(id);
+            const usedExplicitTool = recorded !== undefined && [...recorded].some((n) => EXPLICIT_REPLY_TOOLS.has(n));
+            const text = contentText(ev.data);
+            const senderOpen = isRunning(entry.from);
+            trace('decide-input', `text=${JSON.stringify(text.slice(0, 30))} explicit=${usedExplicitTool} senderOpen=${senderOpen}`);
+            const decision = chain.decideAutoForward({
+              from: id,
+              text,
+              usedExplicitTool,
+              senderOpen,
+              senderWaiting: entry.waiting,
+            });
+            trace('decision', `${decision.action}/${decision.reason}`);
+            if (decision.action !== 'forward') return;
+            // 转发一次就够了：链就此收尾，B 后面再输出也不会重复转。
+            chain.settle(token);
+            const envelope = `【Agent 消息·reply】from ${id}（自动转发·hop=${decision.hop}）\n${decision.text}`;
+            trace('deliver-with-wake', `to=${decision.to}`);
+            void deliverWithWake(decision.to, envelope, id, 'steer').then((sent) => {
+              trace('delivered', `ok=${sent.ok} via=${sent.via ?? ''} error=${sent.error ?? ''}`);
+            });
+            audit({ ev: 'auto-forward', from: id, to: decision.to, hop: decision.hop, ok: true, body: decision.text });
+            return;
+          }
+          if (type === 'turn/end') {
+            trace('turn-end');
+            onTurnEnded(id);
+          }
+        } catch (e) {
+          // 观察者不能把会话弄坏，但也不能悄悄吞掉：自动转发失败必须留痕，否则"没收到回话"
+          // 这个现象就查无实据。写入审计（不抛），运行时只多一行。
+          try { audit({ ev: 'auto-forward-error', from: String(id), error: e && e.message ? e.message : String(e) }); } catch {}
+        }
+      });
+    } catch {
+      watched.delete(id);
+    }
+  };
+
+  /**
+   * 从 assistant/message 事件里取纯文本输出。
+   *
+   * 结构是 `{ message: { content: [{type:'text', text}] } }`；非 text 块（工具调用等）直接跳过，
+   * 因为自动转发只该转"它说出来的话"。
+   */
+  function contentText(data) {
+    const blocks = data && data.message && Array.isArray(data.message.content) ? data.message.content : [];
+    return blocks.filter((b) => b && b.type === 'text' && typeof b.text === 'string').map((b) => b.text).join('\n').trim();
+  }
 
   /**
    * 会话最后一次"真的动过"的时间（毫秒时间戳），取不到返回 undefined。
@@ -435,9 +759,30 @@ export function apply(ctx) {
     },
   };
 
+  /**
+   * report_ack（A 步）：轮末上报接口。
+   * 零参数、零文字：只把"本回合已上报"记进内存表，供轮末判定消账。
+   * 设计要点（用户原话）："这个接口不写文字，只记录「本回合已上报」"——所以
+   * 返回值只有一行「已记账」，不转发、不进收件箱、不产生任何正文。
+   */
+  const defReportAck = {
+    name: 'report_ack',
+    description: 'Report that you are stopping (zero arguments). Use it when a turn ends without calling agent_send/cmd_reply: it records the report and sends nothing. The manager-side ack enforcer only wakes a worker that stops silently.',
+    parameters: { type: 'object', additionalProperties: false, properties: {} },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render: (_a, v) => [{ type: 'text', text: typeof v?.text === 'string' ? v.text : JSON.stringify(v) }],
+    },
+    async execute(_args, exec) {
+      const actor = String((exec && exec.agent && exec.agent.id) || '');
+      if (!actor) return { ok: false, text: '拿不到调用者会话 id，拒绝执行' };
+      const r = ack.noteAck(actor);
+      return { ok: true, duplicate: r.duplicate, sessionId: actor, text: '已记账' };
+    },
+  };
+
   const defSessions = {
-    name: 'agent_sessions',
-    description:
+    name: 'agent_sessions',    description:
       'List conversations (sessions) with title, session id and workspace. Read-only. ' +
       'Includes sessions that are not currently running, newest first. ' +
       '`*` marks a session that has a turn in flight right now (not merely one that was ever woken). ' +
@@ -621,6 +966,8 @@ export function apply(ctx) {
           continue;
         }
         const sent = await deliverWithWake(item.sessionId, envelope, sender, mode);
+        // B 步：发给某 Worker 成功 ⇒ 记 pendingAck，等它下一回合 report_ack 消账
+
         audit({
           ev: 'send', id: randomUUID(), from: sender, to: item.sessionId, kind, hop: 0,
           ok: sent.ok, error: sent.error ?? null, via: sent.via ?? null, body: text, broadcastGroup: group,
@@ -662,10 +1009,226 @@ export function apply(ctx) {
     },
   };
 
+  // ── V1.3 新接口：指令发送 / 指令回复 ────────────────────────────────
+
+  /**
+   * 指令发送：一次调用发给 N 个接收者，群发也只算 1 次调用。
+   *
+   * 接收者只有两类，与手稿一致：
+   *   · OK 接口（不传文字）——对方只需确认收到，回话为空；
+   *   · 有链接口（反向发出去）——对方带着文字反向投递回来。
+   * 发送者默认等待：`await=false` 才立即返回。等待按 3 + 10 秒两段。
+   */
+  const defCommandSend = {
+    name: 'cmd_send',
+    description:
+      'Send ONE instruction to one or more Agents in a single call (a group send costs 1 tool call). ' +
+      'Receivers are of two kinds: the OK interface (no text — acknowledgement only) and the chained interface (sends text back). ' +
+      'The sender WAITS by default (3 s, then up to 10 s more) and gets "n 个通过 / n 个有链 / n 个有链文字". ' +
+      'Set await=false to fire and forget. Never include secrets.',
+    parameters: {
+      type: 'object', additionalProperties: false,
+      properties: {
+        targets: {
+          description: 'Array of session ids / 8-char id prefixes (a JSON-encoded array string is accepted), or "all" / "running".',
+          oneOf: [{ type: 'array', items: { type: 'string' } }, { type: 'string' }],
+        },
+        text: { type: 'string', description: 'Instruction text, max 500 chars. No secrets.' },
+        expectsReply: { type: 'boolean', description: 'Whether a reply is expected (default true for an instruction).' },
+        await: { type: 'boolean', description: 'Wait for replies (default true). false returns immediately.' },
+      },
+      required: ['targets', 'text'],
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render: (_a, v) => [{ type: 'text', text: typeof v?.text === 'string' ? v.text : JSON.stringify(v) }],
+    },
+    async execute(args, exec) {
+      const sender = senderOf(exec);
+      const text = String(args?.text ?? '').trim();
+      const check = validateSend({ kind: 'request', body: text, hop: 0 });
+      if (!check.ok) {
+        audit({ ev: 'reject', reason: check.error, from: sender, to: 'command', body: text.slice(0, 80) });
+        return { ok: false, text: check.error };
+      }
+      const rawList = parseTargets(args?.targets);
+      if (!rawList.ok) return { ok: false, text: rawList.error };
+      const resolved = resolveBroadcastTargets(liveIds(), rawList.list, { sender });
+      if (!resolved.ok) return { ok: false, text: resolved.error };
+      const plan = resolved.targets.filter((t) => t.sessionId);
+      if (plan.length === 0) return { ok: false, text: '没有可发送的目标（自己默认被排除）' };
+
+      const expectsReply = args?.expectsReply !== false;
+      const shouldAwait = args?.await !== false;
+      /*
+       * 两个开关不是一回事，早期版本把它们混成一个，导致 await:false 的指令永远收不到自动转发：
+       *   · expectsReply —— B 该不该回话（决定链要不要转回去）；
+       *   · shouldAwait   —— A 此刻是不是阻塞着等（只决定发送方等不等，不决定转不转）。
+       * 只要 A 声明期待回话，就有资格收转发；它没阻塞等待时，转发仍会送到，只是 A 下一轮才看到。
+       */
+      const waiting = expectsReply;
+      const tally = emptyTally();
+      const id = randomUUID();
+      const delivery = [];
+      for (const item of plan) {
+        watchSession(item.sessionId);
+        const token = chain.open({ from: sender, to: item.sessionId, hop: 0, expectsReply, waiting });
+        const envelope = `【指令】from ${sender}${expectsReply ? '（期待回话）' : '（无需回话）'}\n${text}`;
+        const sent = await deliverWithWake(item.sessionId, envelope, sender, 'steer');
+        if (sent.ok) { chain.markPushed(token); } else chain.settle(token);
+        delivery.push({ target: item.sessionId, ok: sent.ok, via: sent.ok ? sent.via : null, error: sent.ok ? null : sent.error, token });
+        audit({
+          ev: 'command', id, from: sender, to: item.sessionId, ok: sent.ok,
+          error: sent.ok ? null : sent.error, expectsReply, body: text,
+        });
+      }
+
+      const lines = delivery.map((d) => (d.ok ? `✓ ${d.target} 已送达` : `✗ ${d.target} ${d.error}`));
+      if (!shouldAwait || !expectsReply) {
+        return { ok: delivery.some((d) => d.ok), id, tally, text: `指令已发出（不等回话）\n${lines.join('\n')}` };
+      }
+      // 等待回话：3 + 10 秒。回话由「指令回复」或自动转发计数。
+      const summary = await awaitReplies(id, tally, delivery.filter((d) => d.ok));
+      return { ok: true, id, tally, text: `${lines.join('\n')}\n${summary}` };
+    },
+  };
+
+  /**
+   * 指令回复：接收者把结果交回来。
+   *
+   * 两种形态对应手稿里的两类接收者：`via='ok'` 时 text 必须为空（OK 接口不能传文字，
+   * 传了就拒，避免"确认收到了"和"我干了什么"混在一起）；`via='chain'` 时才允许带文字。
+   */
+  const defCommandReply = {
+    name: 'cmd_reply',
+    description:
+      'Reply to an instruction (指令发送). via="ok" acknowledges with NO text (the OK interface cannot carry words); ' +
+      'via="chain" sends text back to the sender. Reply text is delivered as an Agent message, never a user message.',
+    parameters: {
+      type: 'object', additionalProperties: false,
+      properties: {
+        to: { type: 'string', description: 'Sender session id (session-<uuid> or bare uuid).' },
+        via: { type: 'string', enum: ['ok', 'chain'], description: 'ok = acknowledgement, no text. chain = send text back.' },
+        text: { type: 'string', description: 'Reply text. Required for via="chain", forbidden for via="ok".' },
+        replyTo: { type: 'string', description: 'Optional instruction id this reply answers, so the sender can attribute it.' },
+      },
+      required: ['to', 'via'],
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render: (_a, v) => [{ type: 'text', text: typeof v?.text === 'string' ? v.text : JSON.stringify(v) }],
+    },
+    async execute(args, exec) {
+      const sender = senderOf(exec);
+      const via = args?.via === 'chain' ? 'chain' : 'ok';
+      const text = String(args?.text ?? '').trim();
+      if (via === 'ok' && text !== '') {
+        audit({ ev: 'reject', reason: 'ok-interface-cannot-carry-text', from: sender, to: args?.to });
+        return { ok: false, text: 'OK 接口不能带文字：带话请用 via="chain"' };
+      }
+      if (via === 'chain') {
+        const check = validateSend({ kind: 'reply', body: text, hop: 1 });
+        if (!check.ok) return { ok: false, text: check.error };
+      }
+      const target = resolveTarget(liveIds(), args?.to);
+      if (!target.ok) return { ok: false, text: target.error };
+
+      const envelope = via === 'chain'
+        ? `【指令回复·有链】from ${sender}\n${text}`
+        : `【指令回复·通过】from ${sender}`;
+      const sent = await deliverWithWake(target.sessionId, envelope, sender, 'steer');
+      audit({ ev: 'command-reply', from: sender, to: target.sessionId, via, ok: sent.ok, body: text });
+      return sent.ok
+        ? { ok: true, text: `已把${via === 'chain' ? '有链回复' : '通过回执'}交回 ${target.sessionId}` }
+        : { ok: false, text: sent.error };
+    },
+  };
+
+  /**
+   * 等回话：先 3 秒，未完成再续 10 秒；到点返回当前汇总。
+   *
+   * 返回的是汇总文本而不是抛错——超时是正常结果（手稿的 3+10 本身就是"等到什么时候算数"）。
+   */
+  async function awaitReplies(id, tally, entries = []) {
+    const token = `wait-${id}`;
+    const transcript = [];
+    return await new Promise((resolve) => {
+      let settled = false;
+      let elapsed = 0;
+      const entryById = new Map(entries.map((e) => [e.id, e]));
+      const cleanup = () => {
+        settled = true;
+        instructionWaiters.delete(token);
+      };
+      const finish = (why) => {
+        if (settled) return;
+        cleanup();
+        const body = transcript.length > 0 ? `\n回话：${transcript.join('；')}` : '';
+        resolve(`${why}：${renderTally(tally)}${body}`);
+      };
+      instructionWaiters.set(token, (reply) => {
+        if (settled) return;
+        countReply(tally, reply);
+        const who = reply.id !== undefined ? (entryById.get(reply.id)?.target ?? String(reply.id)) : String(reply.from ?? '');
+        transcript.push(`${who}${reply.text ? `「${String(reply.text).slice(0, 40)}」` : ''}`);
+        // 所有送达的目标都回过了就不必等到超时。
+        if (entries.length > 0 && tally.ok + tally.chained + tally.chainedWithText >= entries.length) {
+          finish('全部回话');
+        }
+      });
+      const tick = (waited) => {
+        if (settled) return;
+        const d = waitDecision(waited);
+        if (d.done) { finish('等待超时（3+10 秒）'); return; }
+        const next = d.phase === 1 ? WAIT_PHASES_MS[0] : WAIT_TOTAL_MS;
+        setTimeout(() => tick(next), next - waited).unref?.();
+      };
+      tick(0);
+    });
+  }
+
+  /** 解析指令目标：数组、JSON 字符串数组、"all" / "running" 三种写法。 */
+  function parseTargets(raw) {
+    if (Array.isArray(raw)) return { ok: true, list: raw };
+    if (typeof raw === 'string') {
+      const key = raw.trim().toLowerCase();
+      if (key === 'all') return { ok: true, list: liveIds().filter((id) => !readArchivedIds().has(id)) };
+      if (key === 'running') return { ok: true, list: liveRunningIds().filter((id) => !readArchivedIds().has(id)) };
+      if (raw.trim().startsWith('[')) {
+        try {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed)) return { ok: true, list: parsed };
+        } catch { return { ok: false, error: 'targets 是字符串但不是合法 JSON 数组' }; }
+        return { ok: false, error: 'targets 必须是数组，或字符串 "all" / "running"' };
+      }
+    }
+    return { ok: false, error: 'targets 必须是数组，或字符串 "all" / "running"' };
+  }
+
   ctx.effect(() => ctx.tools.register(defSend), 'dsh-agent-bus: agent_send');
   ctx.effect(() => ctx.tools.register(defBroadcast), 'dsh-agent-bus: agent_broadcast');
   ctx.effect(() => ctx.tools.register(defInbox), 'dsh-agent-bus: agent_inbox');
   ctx.effect(() => ctx.tools.register(defSessions), 'dsh-agent-bus: agent_sessions');
+  ctx.effect(() => ctx.tools.register(defReportAck), 'dsh-agent-bus: report_ack');
+  ctx.effect(() => ctx.tools.register(defCommandSend), 'dsh-agent-bus: 指令发送');
+  ctx.effect(() => ctx.tools.register(defCommandReply), 'dsh-agent-bus: 指令回复');
+  // 指令回复时把结果计数给等待者（没有等待者就只是审计，不影响投递）。
+  ctx.effect(() => {
+    const onToolsResult = typeof ctx.on === 'function' ? ctx.on('tools/result', (exec, result) => {
+      try {
+        if (exec?.name !== 'cmd_reply' || result?.isError) return;
+        const args = exec.args ?? {};
+        const reply = {
+          via: String(args.via ?? 'ok') === 'chain' ? 'chain' : 'ok',
+          text: args.text,
+          from: exec.agent?.id ?? exec.sessionId,
+          id: args.replyTo,
+        };
+        for (const fn of instructionWaiters.values()) fn(reply);
+      } catch { /* 计数器不能影响工具本身 */ }
+    }) : undefined;
+    return () => { if (typeof onToolsResult === 'function') onToolsResult(); };
+  }, 'dsh-agent-bus: 指令回复计数');
 }
 
 // ---------------------------------------------------------------------------
@@ -849,3 +1412,13 @@ function senderOf(exec) {
   try { if (exec?.sessionId) return String(exec.sessionId); } catch {}
   return 'unknown';
 }
+
+
+
+
+
+
+
+
+
+

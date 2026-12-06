@@ -1,0 +1,18 @@
+PASS 能定位会话日志
+PASS 读到真人消息
+PASS 只含真人（source.kind=user）
+PASS seq 升序
+
+倒数第 1 句（seq=3466）前 20 字：「记住啊，所有绘画都要通用这个TOKEN，」
+倒数第 2 句（seq=3382）前 20 字：「不要让Agent转述一遍，而是问Agen」
+
+PASS token 是两位十六进制
+PASS token 按 256 循环（第 257 个 == 第 1 个）
+PASS 签发的 token 可查到记录
+PASS 记录里存的是哈希不是全文
+PASS token 表是全局单表（不在会话目录）
+PASS 同一 token 三次查询结果完全一致
+PASS 结果里带得出处与签发时间（可直接对外举证）
+PASS 未碰撞的两个 token 各自独立
+
+结果：12 过 / 0 败

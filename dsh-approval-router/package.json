@@ -1,0 +1,26 @@
+{
+  "name": "@local/dsh-approval-router",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "把官方的审批请求只转给持有审批员身份（approver）的会话；超时一律按拒绝处理。",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-user-approval": "*"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/dsh-user-approval": { "optional": true }
+  },
+  "meta": {
+    "title": "DSH Approval Router",
+    "description": "把官方的审批请求只转给持有审批员身份（approver）的会话；超时一律按拒绝处理。"
+  }
+}

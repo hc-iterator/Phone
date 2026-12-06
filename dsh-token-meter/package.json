@@ -1,0 +1,20 @@
+{
+  "name": "@local/dsh-token-meter",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "统计 LLM 调用的 token 与花费：用量采集、价目表、按日 JSONL 记录、校准探针。",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "meta": {
+    "title": "DSH Token Meter",
+    "description": "统计 LLM 调用的 token 与花费：用量采集、价目表、按日 JSONL 记录、校准探针。"
+  }
+}

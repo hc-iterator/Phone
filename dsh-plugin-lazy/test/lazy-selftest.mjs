@@ -104,5 +104,6 @@ const gui = items.find((i) => i.moduleName === '@local/dsh-gui');
 const toolsItem = items.find((i) => i.moduleName === '@deepseek-ai/dsh-tools');
 ok('12 list 字段', !!gui && 'keep' in gui && toolsItem.protected === 'core');
 
-console.log(`\n合计 ${pass} 通过 / ${fail} 失败；setPluginEnabled 调用 ${callCount} 次；日志 ${LOG}`);
-process.exit(fail === 0 ? 0 : 1);
+const total = pass + fail;
+console.log(`\nRESULT: ${pass}/${total} passed`);
+process.exit(pass === total ? 0 : 1);

@@ -1,0 +1,10 @@
+{
+  "name": "@local/dsh-memory-policy",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "按身份定记忆策略：manager 压缩成墓碑，worker 只留事实与经验（过程丢弃），投票折叠；墓碑超限收纳，查询分页。",
+  "exports": { ".": "./index.js", "./package.json": "./package.json" },
+  "dsh": { "bundle": { "patch": "./cordis.patch.yml" } },
+  "meta": { "title": "Memory Policy", "description": "按身份定记忆策略：manager 压缩成墓碑，worker 只留事实与经验（过程丢弃），投票折叠；墓碑超限收纳，查询分页。" }
+}

@@ -116,3 +116,11 @@ junction：`C:\固态盘秘钥\.dsh\profiles\web\node_modules\@local\dsh-auto-co
 - `settleDelayMs` 默认 20 ms 是经验值：太短可能读到上一轮的 `turn/end`，
   真遇到错位就把它调大（或看日志里 `skip: turn not completed (open)` 的比例）。
 - 压缩本身要调一次摘要模型 ⇒ 每个任务结束多一次调用（10 分钟节流兜底）。
+
+## 安装
+
+```powershell
+plugin_manager install_bundle "C:\Users\Chen\Desktop\Pico\PicoPhone\dsh-plugins\dsh-auto-compact"
+```
+
+装完**重启 DSH** 才生效（插件模块是进程级缓存）。也可以跑 `pwsh -File dsh-plugins\install.ps1 -Plugins dsh-auto-compact` 一次装好 junction 与挂载行。

@@ -46,3 +46,11 @@ schemas(scope?: ScopeKey): ToolSchema[]  // scope 传 agent = 该 agent 可见�
 ```powershell
 node smoke-test.mjs     # 退出码 0 = 全过
 ```
+
+## 安装
+
+```powershell
+plugin_manager install_bundle "C:\Users\Chen\Desktop\Pico\PicoPhone\dsh-plugins\dsh-tool-lazy"
+```
+
+装完**重启 DSH** 才生效（插件模块是进程级缓存）。也可以跑 `pwsh -File dsh-plugins\install.ps1 -Plugins dsh-tool-lazy` 一次装好 junction 与挂载行。

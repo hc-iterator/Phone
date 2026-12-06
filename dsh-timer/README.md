@@ -18,3 +18,10 @@
 - 倒计时到期**不会主动弹通知**，只把状态标成"已结束"；要主动提醒需上层轮询 `timer_countdown status`。
 - 状态活在内存里：DSH 重启后所有计时归零（这是有意的，不是 bug）。
 
+## 安装
+
+```powershell
+plugin_manager install_bundle "C:\Users\Chen\Desktop\Pico\PicoPhone\dsh-plugins\dsh-timer"
+```
+
+装完**重启 DSH** 才生效（插件模块是进程级缓存）。也可以跑 `pwsh -File dsh-plugins\install.ps1 -Plugins dsh-timer` 一次装好 junction 与挂载行。

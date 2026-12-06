@@ -1,0 +1,3 @@
+- insert:
+    - id: dsh-rea-lazy
+      name: '@local/dsh-rea-lazy'

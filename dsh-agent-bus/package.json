@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Agent-to-agent message bus: typed envelopes, secret screening, loop limits, JSONL audit.",
+  "description": "Agent 之间的消息总线：带类型的信封、密钥筛查、防循环上限，全程 JSONL 审计。",
   "exports": {
     ".": "./index.js",
     "./package.json": "./package.json"

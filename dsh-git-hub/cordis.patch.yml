@@ -1,0 +1,5 @@
+# dsh-git-hub 的挂载行。名字与 package.json 的 name 一致。
+- insert:
+    - id: dsh-git-hub
+      name: 'dsh-git-hub'
+      config: {}

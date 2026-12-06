@@ -196,3 +196,11 @@ CLI 的 `--set-profile` / `--set-profile-file` 是给人手动校准用的后门
 - **画像回档工具**：`profile_history` 已经存好了，还差一个 `mem_profile_restore`；
 - **事件纠错**：目前事件只追加，写错了只能用 CLI 直改库（以后补 `mem_event_fix`）；
 - 旧插件 `dsh-memory`（另一套库 `%DSH_HOME%\memory\memory.db`，已冻结）与本插件**无关**，不要混用。
+
+## 安装
+
+```powershell
+plugin_manager install_bundle "C:\Users\Chen\Desktop\Pico\PicoPhone\dsh-plugins\dsh-memdb"
+```
+
+装完**重启 DSH** 才生效（插件模块是进程级缓存）。也可以跑 `pwsh -File dsh-plugins\install.ps1 -Plugins dsh-memdb` 一次装好 junction 与挂载行。

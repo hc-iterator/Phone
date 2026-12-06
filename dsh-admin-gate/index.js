@@ -19,10 +19,18 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import * as gate from './lib/gate.js';
+// 供路由插件调用：危险分类是纯函数，直接从 lib 重导出。
+export { classifyOp } from './lib/gate.js';
+import * as scriptGate from './lib/script-gate.js';
 
 export const name = '@local/dsh-admin-gate';
-// webServer 是可选依赖：有 Web 宿主时才注册路由；没有时仍可用三个工具。
-export const inject = { tools: { required: true }, webServer: { required: false } };
+// 显式依赖：tools 必需；webServer/settings/subagents 可选（缺了打降级日志，不静默吞）
+export const inject = {
+  tools: { required: true },
+  webServer: { required: false },
+  settings: { required: false },
+  subagents: { required: false },
+};
 
 // ── 常量 ────────────────────────────────────────────────────────────────
 
@@ -30,6 +38,21 @@ export const inject = { tools: { required: true }, webServer: { required: false 
 const AUTHORIZER = 'session-b1774d91-62e0-47e0-aa6a-b98c406ad7f1';
 
 const DSH_HOME = process.env.DSH_HOME || path.join(os.homedir(), '.dsh');
+// ── 插件页配置（Config schema）─────────────────────────────────────────────
+// 工作区插件不在 dsh 的 node_modules 里，裸包名 @deepseek-ai/schemastery 解析不到，
+// 所以按 dsh 安装位置用绝对 file:// 动态导入；解析失败就退化成"没有 schema"（插件照常运行）。
+const __schema = await (async () => {
+  const appData = process.env.APPDATA || '';
+  if (!appData) return null;
+  const file = appData + '/npm/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/schemastery/lib/index.mjs';
+  try { return (await import('file:///' + file.replace(/\\/g, '/'))).default; } catch { return null; }
+})();
+export const Config = __schema ? __schema.object({
+  legacyGateTools: __schema.boolean().default(false)
+    .description('是否注册旧的 gate_* 工具（gate_request/gate_decide/gate_status 等）。关着时危险操作仍由工具执行前的拦截挡下，只是不再暴露这些工具。'),
+  enforce: __schema.boolean().default(true)
+    .description('是否启用 tools/pre-execute 拦截（危险操作/子代理白名单/单步上限/并行排队）。设为 false 时保留身份注入与会话设置，但不再拦截任何工具调用。'),
+}) : undefined;
 const PM_DIR = path.join(DSH_HOME, 'pm');
 const STATE_FILE = path.join(PM_DIR, 'state.json');
 const AUDIT_FILE = path.join(PM_DIR, 'audit.jsonl');
@@ -418,11 +441,233 @@ function readRequestBody(req) {
  * 路径挂在插件自己的前缀下（/.dsh-admin-gate/…）：/api 是 DSH 保留的 RPC 前缀，
  * 插件路由注册在 /api 下不会被命中（2026-11-11 独立实例实测 404）。
  */
+// ── 会话级设置（身份 / 单步工具上限 / 子代理）──────────────────────────────
+// 存 %DSH_HOME%\session-settings\<sessionId>.json，一个会话一个文件。
+const SESSION_SETTINGS_DIR = path.join(DSH_HOME, 'session-settings');
+
+const SESSION_DEFAULTS = {
+  identity: 'worker',                 // manager | worker | other
+  identityPrompt: '',                 // 身份提示词，注入该会话的系统提示
+  maxToolCallsPerStep: 0,             // 0 = 不限制
+  subagentModels: [],                 // 允许子代理使用的 route，如 "hapiopen-gpt/gpt-6-astra"
+  maxSubagents: 3,
+};
+
+function sessionSettingsFile(sessionId) {
+  return path.join(SESSION_SETTINGS_DIR, `${sessionId}.json`);
+}
+
+/** 新会话默认值：存 _defaults.json，缺省回落到代码默认。 */
+function sessionDefaultsFile() {
+  return path.join(SESSION_SETTINGS_DIR, '_defaults.json');
+}
+function readSessionDefaults() {
+  try {
+    const raw = fs.readFileSync(sessionDefaultsFile(), 'utf8');
+    const parsed = JSON.parse(raw);
+    return { ...SESSION_DEFAULTS, ...(parsed && typeof parsed === 'object' ? parsed : {}) };
+  } catch {
+    return { ...SESSION_DEFAULTS };
+  }
+}
+function writeSessionDefaults(patch) {
+  const next = { ...readSessionDefaults(), ...(patch || {}) };
+  fs.mkdirSync(SESSION_SETTINGS_DIR, { recursive: true });
+  fs.writeFileSync(sessionDefaultsFile(), JSON.stringify(next, null, 2), 'utf8');
+  return next;
+}
+
+function readSessionOverrides(sessionId) {
+  try {
+    const raw = fs.readFileSync(sessionSettingsFile(sessionId), 'utf8');
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function readSessionSettings(sessionId) {
+  try {
+    const raw = fs.readFileSync(sessionSettingsFile(sessionId), 'utf8');
+    const parsed = JSON.parse(raw);
+    return { ...readSessionDefaults(), ...(parsed && typeof parsed === 'object' ? parsed : {}) };
+  } catch {
+    return { ...readSessionDefaults() };
+  }
+}
+
+function writeSessionSettings(sessionId, patch, clearKeys) {
+  // 会话文件里**只存用户显式改过的键**。这里刻意不从 readSessionSettings（默认值+覆盖）
+  // 起步：那样每次保存都会把当时的值固化成会话值，"未覆盖就跟随全局"立刻断掉。
+  const next = { ...readSessionOverrides(sessionId), ...(patch || {}) };
+  if (Array.isArray(clearKeys)) for (const key of clearKeys) delete next[key];
+  fs.mkdirSync(SESSION_SETTINGS_DIR, { recursive: true });
+  fs.writeFileSync(sessionSettingsFile(sessionId), JSON.stringify(next, null, 2), 'utf8');
+  return next;
+}
+
+/**
+ * 身份提示词的**启动快照**：sessionId → 身份文本。
+ *
+ * 用户明确要求"仅在 DSH 启动时检查一次"：apply() 里把 session-settings 目录扫一遍算好，
+ * 之后 agent 每一步装配都只读这一份 Map，**绝不读盘**。所以改了提示词必须重启 DSH 才生效。
+ */
+const BOOT_IDENTITY = new Map();
+
+/** 由一份会话设置算出身份文本；空提示词返回 ''（表示不注入）。 */
+function identityTextFromSettings(st) {
+  const prompt = st && typeof st.identityPrompt === 'string' ? st.identityPrompt : '';
+  if (prompt === '') return '';
+  return `【会话设置·身份：${st.identity || 'worker'}】\n${prompt}`;
+}
+
+/** 扫 session-settings 目录，为每个会话算出身份文本（只在启动时调一次）。 */
+function buildIdentitySnapshot() {
+  const out = new Map();
+  let names = [];
+  try {
+    names = fs.readdirSync(SESSION_SETTINGS_DIR).filter((n) => n.endsWith('.json') && !n.startsWith('_'));
+  } catch {
+    return out;   // 目录不存在 = 还没人存过会话设置
+  }
+  for (const name of names) {
+    const sid = name.replace(/\.json$/, '');
+    try {
+      const text = identityTextFromSettings(readSessionSettings(sid));
+      if (text !== '') out.set(sid, text);
+    } catch { /* 单个文件坏了不影响其它会话 */ }
+  }
+  return out;
+}
+
+/** 终端会话级覆盖"只提示一次"的去重表（避免每次工具调用刷屏）。 */
+const terminalOverrideNotes = new Set();
+
+/** 记一条"这个覆盖只是提示、不是真的改参数"的日志（每个 会话+键+值 一次）。 */
+function noteTerminalOverride(agentId, key, value) {
+  const tag = `${agentId}|${key}|${value}`;
+  if (terminalOverrideNotes.has(tag)) return;
+  terminalOverrideNotes.add(tag);
+  log(`terminal ${key} override is advisory here: session=${agentId} value=${value} (tools/pre-execute cannot rewrite args)`);
+}
+
+const IDENTITIES = ['manager', 'worker', 'other'];
+/** 由 apply 注入的运行期上下文（HTTP 处理器是模块级函数，拿不到 ctx）。 */
+let activeCtx = null;
+
+/** 校验并归一化会话设置；非法值返回 {ok:false,error}。 */
+function validateSessionSettings(patch) {
+  const p = patch || {};
+  const out = {};
+  if (p.identity !== undefined) {
+    if (!IDENTITIES.includes(p.identity)) return { ok: false, error: `identity 只能是 ${IDENTITIES.join('/')}` };
+    out.identity = p.identity;
+  }
+  if (p.identityPrompt !== undefined) {
+    const s = String(p.identityPrompt ?? '');
+    if (s.length > 4000) return { ok: false, error: '身份提示词超过 4000 字上限' };
+    out.identityPrompt = s;
+  }
+  if (p.maxToolCallsPerStep !== undefined) {
+    const n = Number(p.maxToolCallsPerStep);
+    if (!Number.isFinite(n) || n < 0 || n > 1000) return { ok: false, error: '单步工具上限需在 0–1000' };
+    out.maxToolCallsPerStep = Math.floor(n);
+  }
+  if (p.maxSubagents !== undefined) {
+    const n = Number(p.maxSubagents);
+    if (!Number.isFinite(n) || n < 1 || n > 10) return { ok: false, error: '子代理并发上限需在 1–10' };
+    out.maxSubagents = Math.floor(n);
+  }
+  if (p.subagentModels !== undefined) {
+    if (!Array.isArray(p.subagentModels) || p.subagentModels.some((x) => typeof x !== 'string' || !x.includes('/'))) {
+      return { ok: false, error: 'subagentModels 必须是 "provider/model" 字符串数组' };
+    }
+    if (p.subagentModels.length > 32) return { ok: false, error: 'subagentModels 最多 32 条' };
+    out.subagentModels = p.subagentModels;
+  }
+  return { ok: true, value: out };
+}
+
 async function handleHttpRequest(req, res) {
   const actor = 'gui:user';
   const url = new URL(req.url || '/.dsh-admin-gate/state', 'http://127.0.0.1');
   const action = (url.pathname.replace(/^\/\.dsh-admin-gate\/?/, '').replace(/\/+$/, '') || 'state');
   try {
+    const pathOnly = url.pathname;
+    const act0 = (pathOnly.replace(/^\/\.dsh-admin-gate\/?/, '').replace(/\/+$/, '') || 'state');
+
+    // 归档会话 id 列表（只读）：客户端据此隐藏"会话设置"菜单项。
+    // 数据源是 %DSH_HOME%\storages\workspace.json 的 global.archivedSessionIds ——
+    // 官方 store 在客户端没有暴露归档 selector，所以由宿主这里读文件、经 HTTP 给前端。
+    if (req.method === 'GET' && act0 === 'archived') {
+      let ids = [];
+      let source = 'none';
+      try {
+        const file = path.join(DSH_HOME, 'storages', 'workspace.json');
+        const doc = JSON.parse(fs.readFileSync(file, 'utf8'));
+        const list = doc && doc.global && doc.global.archivedSessionIds;
+        if (Array.isArray(list)) {
+          ids = list.filter((x) => typeof x === 'string');
+          source = 'workspace.json';
+        }
+      } catch (err) {
+        log(`archived list read failed: ${err && err.message ? err.message : String(err)}`);
+      }
+      jsonReply(res, 200, { ok: true, source, archived: ids });
+      return;
+    }
+    // 会话级设置：读
+    if (req.method === 'GET' && act0 === 'session-settings') {
+      const sid = normalizeSessionId(url.searchParams.get('id') || '');
+      if (!sid) { jsonReply(res, 400, { ok: false, error: 'bad-session-id' }); return; }
+      // settings = **只含用户覆盖的键**（前端据此判断"这一行是否覆盖"）；
+      // effective = 覆盖 + 默认值的合并结果，仅供对账/调试。
+      jsonReply(res, 200, { ok: true, sessionId: sid, settings: readSessionOverrides(sid), effective: readSessionSettings(sid), defaults: readSessionDefaults(), overrides: readSessionOverrides(sid) });
+      return;
+    }
+    // 全局设置快照：读 DSH 真实 settings 服务，读不到返回 null（前端显示未知，不硬编码）
+    if (req.method === 'GET' && act0 === 'session-settings.global') {
+      let snapshot = null;
+      try {
+        const ctx0 = typeof activeCtx !== 'undefined' ? activeCtx : undefined;
+        const settingsSvc = ctx0 && typeof ctx0.get === 'function' ? ctx0.get('settings') : undefined;
+        if (settingsSvc && typeof settingsSvc.describe === 'function') {
+          const described = await settingsSvc.describe();
+          snapshot = JSON.parse(JSON.stringify(described === undefined ? null : described));
+        } else if (settingsSvc && typeof settingsSvc.get === 'function') {
+          snapshot = settingsSvc.get();
+        }
+      } catch (err) {
+        log(`global settings read failed: ${err && err.message}`);
+      }
+      jsonReply(res, 200, { ok: true, global: snapshot });
+      return;
+    }
+    // 会话级设置：把当前值存成"新会话默认值"
+    if (req.method === 'POST' && act0 === 'session-settings.defaults') {
+      const body0 = await readRequestBody(req);
+      const v0 = validateSessionSettings(body0.settings);
+      if (!v0.ok) { jsonReply(res, 400, { ok: false, error: v0.error }); return; }
+      const saved0 = writeSessionDefaults(v0.value);
+      jsonReply(res, 200, { ok: true, defaults: saved0 });
+      return;
+    }
+    // 会话级设置：可用模型清单（供多选）
+    if (req.method === 'GET' && act0 === 'session-settings.models') {
+      const llm = activeCtx && activeCtx.get ? activeCtx.get('llm') : undefined;
+      const routes = [];
+      if (llm && typeof llm.listProviders === 'function') {
+        for (const prov of llm.listProviders()) {
+          try {
+            for (const m of await llm.listModels(prov.id)) routes.push({ provider: prov.id, model: m.id, label: `${prov.id}/${m.id}` });
+          } catch { /* 单个 provider 失败跳过 */ }
+        }
+      }
+      jsonReply(res, 200, { ok: true, routes });
+      return;
+    }
+
     if (req.method === 'GET' && action === 'state') {
       jsonReply(res, 200, { ok: true, ...stateView() });
       return;
@@ -431,6 +676,16 @@ async function handleHttpRequest(req, res) {
 
     const body = await readRequestBody(req);
     const act = body.action || action;
+
+    if (act === 'session-settings.set') {
+      const sid = normalizeSessionId(body.sessionId);
+      if (!sid) { jsonReply(res, 400, { ok: false, error: 'bad-session-id' }); return; }
+      const v = validateSessionSettings(body.settings);
+      if (!v.ok) { jsonReply(res, 400, { ok: false, error: v.error }); return; }
+      const saved = writeSessionSettings(sid, v.value, Array.isArray(body.clearKeys) ? body.clearKeys : []);
+      jsonReply(res, 200, { ok: true, sessionId: sid, settings: saved });
+      return;
+    }
 
     if (act === 'grant' || act === 'revoke') {
       const target = normalizeSessionId(body.sessionId);
@@ -463,7 +718,11 @@ function normalizeSessionId(input) {
 
 // ── 插件主体 ────────────────────────────────────────────────────────────
 
-export function apply(ctx) {
+export function apply(ctx, config) {
+  // legacyGateTools=false（默认）时不再注册 7 个 gate_* 工具；改成 true 可恢复。
+  const legacyGateTools = !!(config && config.legacyGateTools === true);
+  // enforce=false：保留身份注入/会话设置，但停掉全部 tools/pre-execute 拦截。
+  const enforceHooks = !(config && config.enforce === false);
   ensureDir();
   log('apply: enter');
 
@@ -479,6 +738,8 @@ export function apply(ctx) {
 
   // ── 危险操作闸门（P1）────────────────────────────────────────────
   const approverOf = (st) => (st && st.approver) || gate.DEFAULT_APPROVER;
+  /** 2026-11-19：监督人（PicoMode）。只有否决权与受通知权。 */
+  const SUPERVISOR = 'session-b1774d91-62e0-47e0-aa6a-b98c406ad7f1';
 
   const relay = (ctxArg, toId, body, senderId) => {
     try {
@@ -573,7 +834,7 @@ export function apply(ctx) {
       },
       required: ['id', 'decision'],
     },
-    async ({ args, actor, role, state }) => {
+    async ({ args, actor, role, state, ctxArg }) => {
       const id = String(args.id || '');
       const decision = String(args.decision || '');
       if (decision !== 'approve' && decision !== 'deny') return { ok: false, text: 'decision 只能是 approve 或 deny' };
@@ -582,10 +843,16 @@ export function apply(ctx) {
       }
       const pending = gate.readPending()[id];
       if (!pending) return { ok: false, text: `没有这个请求：${id}` };
-      if (!role.isHuman && pending.actor === actor) {
-        return { ok: false, text: '审批人不能批准自己发起的操作：请交用户审批' };
-      }
+      // 2026-11-19（用户批准）：审批员可以批自己的请求，台账记 selfApproval 留痕。
       const r = gate.decide({ id, decision, decider: role.isHuman ? 'user' : actor, reason: args.reason });
+      // 受通知权：每次落定都通知监督人（PicoMode）
+      if (r.ok) {
+        try {
+          relay(ctxArg, SUPERVISOR,
+            `【闸门决定】${id} ${pending.op} → ${r.status}\n执行者：${pending.actor}\n裁决者：${role.isHuman ? 'user' : actor}${pending.actor === actor ? '（自批）' : ''}\n理由：${args.reason || '（无）'}`,
+            actor);
+        } catch { /* 通知失败不影响裁决 */ }
+      }
       return { ok: r.ok, status: r.status, text: r.text };
     },
   );
@@ -611,7 +878,98 @@ export function apply(ctx) {
     },
   );
 
-  for (const def of [defRequest, defDecide, defStatus]) {
+  // ── 脚本级越权审批（gate_script）：审脚本不审命令 ────────────────
+  const defScriptRequest = gateToolDef(
+    'gate_script_request',
+    'Request approval to run one whole PowerShell script once. Registers its path and sha256; approval is a one-shot token.',
+    {
+      type: 'object', additionalProperties: false,
+      properties: {
+        path: { type: 'string', description: 'Script path (must live under %DSH_HOME%\\gate\\scripts).' },
+        purpose: { type: 'string', description: 'Why this script is needed (audited).' },
+      },
+      required: ['path', 'purpose'],
+    },
+    async ({ args, actor, state, ctxArg }) => {
+      const r = scriptGate.requestScript({ actor, scriptPath: args.path, purpose: args.purpose });
+      if (!r.ok) return { ok: false, status: r.status, text: r.text };
+      const approver = approverOf(state);
+      if (approver) {
+        relay(ctxArg, approver, `【脚本待批】\n路径：${args.path}\n哈希：${String(r.sha || '').slice(0, 19)}…\n用途：${args.purpose}\nid：${r.id}\n批准：gate_script_decide({id:"${r.id}",decision:"approve"})`, actor);
+      }
+      return { ok: true, id: r.id, sha: r.sha, text: r.text };
+    },
+  );
+
+  const defScriptDecide = gateToolDef(
+    'gate_script_decide',
+    'Approve or deny one pending script request. Only the configured approver or the user may decide.',
+    {
+      type: 'object', additionalProperties: false,
+      properties: {
+        id: { type: 'string' },
+        decision: { type: 'string', enum: ['approve', 'deny'] },
+        reason: { type: 'string' },
+      },
+      required: ['id', 'decision'],
+    },
+    async ({ args, actor, role, state }) => {
+      if (!role.isHuman && !role.isApprover) return { ok: false, text: `无权限：只有权限管理员（${approverOf(state)}）或用户能审批` };
+      const r = scriptGate.decideScript({ id: String(args.id || ''), decision: String(args.decision || ''), decider: role.isHuman ? 'user' : actor });
+      return { ok: r.ok, status: r.status, text: r.text };
+    },
+  );
+
+  const defScriptRun = gateToolDef(
+    'gate_script_run',
+    'Run one approved script once (host-side, one shot). Rejects when not approved, already used, or the file changed after approval.',
+    {
+      type: 'object', additionalProperties: false,
+      properties: { id: { type: 'string' } },
+      required: ['id'],
+    },
+    async ({ args, actor }) => {
+      const r = await scriptGate.runScript({ id: String(args.id || ''), actor });
+      return r;
+    },
+  );
+
+  // 2026-11-19（用户批准）：一票否决工具，只给监督人与用户。
+  const defVeto = gateToolDef(
+    'gate_veto',
+    'One-shot veto over an approved-but-not-yet-executed request. Only the supervisor (PicoMode) or the user may veto; an already-executed grant cannot be undone.',
+    {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        id: { type: 'string', description: 'Request id to veto.' },
+        reason: { type: 'string', description: 'Why (audited).' },
+      },
+      required: ['id'],
+    },
+    async ({ args, actor, role, ctxArg }) => {
+      const id = String(args.id || '');
+      if (!id) return { ok: false, text: 'id 不能为空' };
+      if (!role.isHuman && actor !== SUPERVISOR) {
+        return { ok: false, text: '无权限：只有监督人（PicoMode）或用户能行使否决权' };
+      }
+      let r = gate.veto({ id, decider: role.isHuman ? 'user' : actor, reason: args.reason });
+      // 脚本类请求走脚本台账（gate_veto 也要能对上）
+      if (!r.ok && (r.status === 'unknown' || /没有这个请求/.test(r.text || ''))) {
+        r = scriptGate.vetoScript({ id, decider: role.isHuman ? 'user' : actor, reason: args.reason });
+      }
+      if (r.ok) {
+        try {
+          relay(ctxArg, SUPERVISOR,
+            `【闸门否决】${id} 已被 ${role.isHuman ? 'user' : actor} 否决\n理由：${args.reason || '（无）'}\n该 gate_ok 立即失效。`,
+            actor);
+        } catch { /* 通知失败不影响否决 */ }
+      }
+      return { ok: r.ok, status: r.status, text: r.text };
+    },
+  );
+
+  for (const def of (legacyGateTools ? [defRequest, defDecide, defStatus, defScriptRequest, defScriptDecide, defScriptRun, defVeto] : [])) {
     ctx.effect(() => ctx.tools.register(def), `dsh-admin-gate: ${def.name}`);
   }
   log('apply: gate tools registered = gate_request,gate_decide,gate_status');
@@ -619,9 +977,11 @@ export function apply(ctx) {
   // 工具执行前硬拦：危险操作没有有效 gate_ok 就拒绝
   try {
     ctx.effect(() => ctx.on('tools/pre-execute', async (exec, next) => {
+      if (!enforceHooks) return next();
       const op = gate.classifyOp(exec && exec.name, exec && exec.arguments);
       if (!op) return next();
       const agentId = String((exec && exec.agent && exec.agent.id) || '');
+
       const token = gate.extractToken(exec && exec.arguments);
       const verdict = gate.authorizationFor({ agentId, op, token });
       if (!verdict.ok) return { kind: 'deny', reason: verdict.reason };
@@ -634,6 +994,199 @@ export function apply(ctx) {
   }
 
   // 超时默认拒绝：每 30 秒扫一次
+  // ── 会话级设置：生效逻辑 ────────────────────────────────────────
+  activeCtx = ctx;
+  // ── 会话设置：启动快照 + 服务 ─────────────────────────────────────
+  // 用户明确要求"仅在 DSH 启动时检查一次"：这里扫一遍 session-settings，算出每个会话的身份文本；
+  // 之后 identity 的每一步装配只读 BOOT_IDENTITY，不再读盘。改设置后必须重启 DSH 才生效。
+  try {
+    BOOT_IDENTITY.clear();
+    for (const [sid, text] of buildIdentitySnapshot()) BOOT_IDENTITY.set(sid, text);
+    log(`identity snapshot: ${BOOT_IDENTITY.size} sessions`);
+  } catch (err) {
+    log(`identity snapshot failed: ${err && err.message ? err.message : String(err)}`);
+  }
+  // 服务契约固定：get(agentId, key, fallback)。它不缓存——调用方是"一次工具调用/一次请求"级别，
+  // 现读文件代价可忽略，也让其它包（web-search 等）总能拿到最新值。
+  const sessionSettingsService = {
+    resolve(agentId) { return readSessionSettings(String(agentId || '')); },
+    get(agentId, key, fallback) {
+      const v = readSessionSettings(String(agentId || ''))[key];
+      return v === undefined ? fallback : v;
+    },
+  };
+  try {
+    if (typeof ctx.provide === 'function') {
+      ctx.provide('sessionSettings');
+      ctx.sessionSettings = sessionSettingsService;
+    } else if (typeof ctx.set === 'function') {
+      ctx.set('sessionSettings', sessionSettingsService);
+    } else {
+      log('apply: 无法注册 sessionSettings（ctx.provide/ctx.set 均不可用）');
+    }
+    log('apply: sessionSettings service registered');
+  } catch (err) { log(`apply: sessionSettings register THREW ${err && err.message}`); }
+
+  // 并行工具调用排队（每会话）
+  const running = new Map(); // agentId → count
+  const waiters = []; // { agentId, resolve }
+  function slotFree(agentId, limit) {
+    return (running.get(agentId) || 0) < limit;
+  }
+  function takeSlot(agentId) { running.set(agentId, (running.get(agentId) || 0) + 1); }
+  function releaseSlot(agentId) {
+    const n = (running.get(agentId) || 1) - 1;
+    if (n <= 0) running.delete(agentId); else running.set(agentId, n);
+    for (let i = 0; i < waiters.length; i++) {
+      if (slotFree(waiters[i].agentId, waiters[i].limit)) { const w = waiters.splice(i, 1)[0]; w.resolve(); return; }
+    }
+  }
+  async function acquireSlot(agentId, limit) {
+    if (slotFree(agentId, limit)) { takeSlot(agentId); return; }
+    const started = Date.now();
+    await new Promise((resolve) => { waiters.push({ agentId, limit, resolve }); });
+    if (Date.now() - started > 5000) log(`排队超过 5s：${agentId} 等待并行槽位`);
+    takeSlot(agentId);
+  }
+
+  // 生效逻辑：终端超时/输出上限、并行数、子智能体限制
+  try {
+    ctx.effect(() => ctx.on('tools/pre-execute', async (exec, next) => {
+      try {
+        if (!enforceHooks) return next();
+      const agentId = String((exec && exec.agent && exec.agent.id) || '');
+      const name = String((exec && exec.name) || '');
+      const st = agentId ? readSessionSettings(agentId) : {};
+      const args = (exec && exec.arguments) || {};
+
+      // 终端超时/输出上限：**不改参数**。
+      // `tools/pre-execute` 是 waterfall，返回值只有 allow/deny/cancel/ask，没有"返回改写后的参数"这条路；
+      // `exec.arguments` 在契约里就是 readonly，实测还是冻结对象 —— 原地赋值会抛
+      // "Cannot assign to read only property 'timeoutMs'"，而且直接冒给模型。
+      // 所以这里只把会话级上限记一条日志（每个「会话+键+值」只记一次），并通过 sessionSettings
+      // 服务暴露出去，由终端工具自己读取（见 docs/补丁-官方包-会话设置.md）。
+      const isTerminal = /^(pwsh|powershell|bash|sh|terminal|shell)$/i.test(name);
+      if (isTerminal) {
+        if (st.terminalTimeoutMs !== undefined) noteTerminalOverride(agentId, 'timeoutMs', st.terminalTimeoutMs);
+        if (st.terminalMaxOutputBytes !== undefined) noteTerminalOverride(agentId, 'maxOutputBytes', st.terminalMaxOutputBytes);
+      }
+
+      // 子智能体：模型白名单 / 并发 / 递归深度
+      if (/^subagent(_fork)?$/i.test(name)) {
+        const allow = st.subagentModels;
+        if (Array.isArray(allow) && allow.length > 0) {
+          const want = String((args && (args.model || args.provider)) || '');
+          if (want && !allow.some((a) => String(a).includes(want))) {
+            return { kind: 'deny', reason: `子代理模型不在白名单：${want}` };
+          }
+        }
+        if (st.subagentMaxParallel !== undefined && st.subagentMaxParallel > 0) {
+          const used = running.get(agentId) || 0;
+          if (used >= st.subagentMaxParallel) return { kind: 'deny', reason: `子代理并发已达上限 ${st.subagentMaxParallel}` };
+        }
+        if (st.subagentMaxDepth !== undefined && typeof args.depth === 'number' && args.depth >= st.subagentMaxDepth) {
+          return { kind: 'deny', reason: `子代理递归深度超限 ${st.subagentMaxDepth}` };
+        }
+      }
+
+      // 并行工具调用数：排队等待而非拒绝
+      const limit = Number(st.toolParallelism) > 0 ? Number(st.toolParallelism) : 0;
+      if (!agentId || !limit) return next();
+      await acquireSlot(agentId, limit);
+      try {
+        return await next();
+      } finally {
+        releaseSlot(agentId);
+      }
+      } catch (err) {
+        // 这个钩子的任何异常都不许冒给模型：记一行日志、放行调用。
+        // 之前正因为原地改只读参数抛 TypeError，模型看到的是
+        // "Cannot assign to read only property 'timeoutMs'"，等于把工具用挂了。
+        log(`pre-execute hook failed (ignored, call allowed): ${err && err.message ? err.message : String(err)}`);
+        return next();
+      }
+    }), 'dsh-admin-gate: session settings enforcement');
+    log('apply: session settings enforcement installed');
+  } catch (err) { log(`apply: enforcement hook THREW ${err && err.message}`); }
+
+  const toolCounters = new Map(); // sessionId → 本步已调用工具数
+
+  try {
+    ctx.effect(() => ctx.on('agent/pre-step', (payload, next) => {
+      try {
+        const id = payload && payload.agent && payload.agent.id;
+        if (id) toolCounters.set(String(id), 0);
+      } catch { /* ignore */ }
+      return next();
+    }), 'dsh-admin-gate: reset step tool counter');
+  } catch (err) { log(`apply: pre-step hook THREW ${err && err.message}`); }
+
+  // 身份提示词：agent 创建时注册一次，text 只从**启动快照**取（用户要求：仅启动时检查一次）。
+  // 所以改了会话设置里的身份提示词，必须重启 DSH 才生效——界面上也这么写。
+  try {
+    ctx.effect(() => ctx.on('agent/created', (payload) => {
+      try {
+        const agent = payload && payload.agent;
+        if (!agent || !agent.id) return;
+        const agentId = String(agent.id);
+        const sp = agent.ctx && typeof agent.ctx.get === 'function' ? agent.ctx.get('systemPrompt') : undefined;
+        if (!sp || typeof sp.context !== 'function') return;
+        const dispose = sp.context({
+          name: 'session-identity',
+          order: 10,
+          // 空字符串 = 本步不注入身份；契约要求每次返回 string，不能返回 undefined。
+          text: () => BOOT_IDENTITY.get(agentId) ?? '',
+        });
+        if (typeof dispose === 'function') ctx.effect?.(() => dispose, 'dsh-admin-gate: session identity');
+        log(`identity context registered for ${agentId} (boot snapshot, ${BOOT_IDENTITY.has(agentId) ? 'has' : 'no'} text)`);
+      } catch (err) { log(`identity context registration failed: ${err && err.message}`); }
+    }), 'dsh-admin-gate: identity injection');
+  } catch (err) { log(`apply: agent-created hook THREW ${err && err.message}`); }
+
+  // 单步工具上限 + 子代理模型/并发限制
+  try {
+    ctx.effect(() => ctx.on('tools/pre-execute', async (exec, next) => {
+      try {
+        if (!enforceHooks) return next();
+        const agentId = String((exec && exec.agent && exec.agent.id) || '');
+        if (!agentId) return next();
+        const st = readSessionSettings(agentId);
+        const name = String((exec && exec.name) || '');
+
+        if (st.maxToolCallsPerStep > 0) {
+          const used = (toolCounters.get(agentId) || 0) + 1;
+          toolCounters.set(agentId, used);
+          if (used > st.maxToolCallsPerStep) {
+            return { kind: 'deny', reason: `已达本次上限：会话设置规定单步最多 ${st.maxToolCallsPerStep} 次工具调用` };
+          }
+        }
+
+        if ((name === 'subagent' || name === 'subagent_fork') && Array.isArray(st.subagentModels) && st.subagentModels.length) {
+          const a = exec.arguments || {};
+          const route = a.provider && a.model ? `${a.provider}/${a.model}` : '';
+          if (route && !st.subagentModels.includes(route)) {
+            return { kind: 'deny', reason: `子代理模型 ${route} 不在本会话允许列表（会话设置）` };
+          }
+        }
+
+        if (name === 'subagent' && st.maxSubagents > 0) {
+          const subs = ctx.get ? ctx.get('subagents') : undefined;
+          if (subs && typeof subs.listChildren === 'function') {
+            const kids = await Promise.resolve(subs.listChildren(agentId)).catch(() => []);
+            const active = (Array.isArray(kids) ? kids : []).filter((k) => k && (k.running === true || k.status === 'running')).length;
+            if (active >= st.maxSubagents) {
+              return { kind: 'deny', reason: `子代理并发已达上限 ${st.maxSubagents}（会话设置）` };
+            }
+          }
+        }
+      } catch (err) {
+        log(`session-settings enforce THREW ${err && err.message}`);
+      }
+      return next();
+    }), 'dsh-admin-gate: session settings enforcement');
+    log('apply: session-settings enforcement installed');
+  } catch (err) { log(`apply: enforcement hook THREW ${err && err.message}`); }
+
   try {
     const timer = setInterval(() => { try { gate.sweepExpired(); } catch { /* ignore */ } }, 30_000);
     if (timer.unref) timer.unref();
@@ -644,6 +1197,10 @@ export function apply(ctx) {
   }
 
   // GUI 的数据/动作入口（浏览器同源 fetch）
+  // 可选依赖缺失时明确降级（不静默吞）
+  if (!(ctx.get && ctx.get('settings'))) log('inject 缺失: settings，已降级');
+  if (!(ctx.get && ctx.get('subagents'))) log('inject 缺失: subagents，已降级');
+
   const webServer = ctx.get ? ctx.get('webServer') : undefined;
   if (!webServer || typeof webServer.register !== 'function') {
     log('apply: webServer 不存在或不可用 -> 路由未注册（工具仍可用）');
@@ -662,3 +1219,15 @@ export function apply(ctx) {
 
 /** 供自测/外部复用（不依赖 ctx）。 */
 export const _internals = { PERMISSIONS, readState, writeState, PM_DIR, STATE_FILE, AUDIT_FILE, normalizeSessionId, AUTHORIZER };
+
+// 供自测使用（不参与运行期逻辑）
+export const _test = { validateSessionSettings, readSessionSettings, writeSessionSettings, readSessionOverrides, readSessionDefaults, writeSessionDefaults, BOOT_IDENTITY, buildIdentitySnapshot, identityTextFromSettings, SESSION_DEFAULTS, IDENTITIES };
+
+
+
+
+
+
+
+
+

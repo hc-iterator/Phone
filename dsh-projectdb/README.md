@@ -33,3 +33,11 @@ node index.js --stats
 - 导入 2830 条 → 有效事实 2776 条（1574 个主题），历史 2821 条，库 0.8 MB
 - 并发测试：两个进程各写同一键 40 次 → **80 次全成功、零丢失、零锁错**
 - 验收：`proj_get PSRAM max_sel` → `18`（带出处 `当前状态.md:162`）
+
+## 安装
+
+```powershell
+plugin_manager install_bundle "C:\Users\Chen\Desktop\Pico\PicoPhone\dsh-plugins\dsh-projectdb"
+```
+
+装完**重启 DSH** 才生效（插件模块是进程级缓存）。也可以跑 `pwsh -File dsh-plugins\install.ps1 -Plugins dsh-projectdb` 一次装好 junction 与挂载行。

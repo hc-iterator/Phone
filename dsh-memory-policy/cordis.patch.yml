@@ -1,0 +1,6 @@
+- insert:
+    - id: dsh-memory-policy
+      name: '@local/dsh-memory-policy'
+      config:
+        pageSize: 10
+        tombstoneLimit: 20

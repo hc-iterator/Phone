@@ -2,8 +2,19 @@
   "name": "@local/dsh-account",
   "version": "0.1.0",
   "private": true,
-  "description": "Balance and token-usage tools: DeepSeek account balance + per-session token accounting",
+  "description": "余额与用量工具：查询 DeepSeek 账户余额，并按会话统计 token 用量。",
   "type": "module",
-  "exports": { ".": "./index.js", "./package.json": "./package.json" },
-  "files": ["index.js", "README.md"]
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
 }

@@ -33,6 +33,36 @@ import { zstdDecompressSync } from 'node:zlib';
 
 export const name = '@local/dsh-blank-reaper';
 
+// ── 插件页配置（Config schema）：镜像 DEFAULTS，键与默认值逐项一致 ────────────
+// 工作区插件不在 dsh 的 node_modules 里，裸包名 @deepseek-ai/schemastery 解析不到，
+// 所以按 dsh 安装位置用绝对 file:// 动态导入；解析失败就退化成"没有 schema"（插件照常运行）。
+const __schema = await (async () => {
+  const appData = process.env.APPDATA || '';
+  if (!appData) return null;
+  const file = appData + '/npm/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/schemastery/lib/index.mjs';
+  try { return (await import('file:///' + file.replace(/\\/g, '/'))).default; } catch { return null; }
+})();
+export const Config = __schema ? __schema.object({
+  graceMs: __schema.number().default(90 * 1000)
+    .description('宽限期（毫秒）：新生成的空草稿在这段时间内绝不动。'),
+  keepPerWorkspace: __schema.number().default(1)
+    .description('每个工作区保留几个空草稿，更旧的进回收站。'),
+  sweepIntervalMs: __schema.number().default(10 * 60 * 1000)
+    .description('后台扫描间隔（毫秒）。'),
+  startupDelayMs: __schema.number().default(60 * 1000)
+    .description('启动后等多久才开始第一轮扫描（毫秒）。'),
+  debounceMs: __schema.number().default(2 * 1000)
+    .description('会话事件触发后的去抖时间（毫秒）。'),
+  minSweepGapMs: __schema.number().default(5 * 1000)
+    .description('两轮扫描之间的最小间隔（毫秒）。'),
+  maxReapsPerSweep: __schema.number().default(50)
+    .description('单轮最多搬走几个草稿，避免启动瞬间搬几百个。'),
+  shareTrashStore: __schema.boolean().default(true)
+    .description('搬走的草稿登记进回收站账本，用户可在界面里恢复。'),
+  dryRun: __schema.boolean().default(false)
+    .description('预演：只报告会搬哪些，不真的动磁盘。'),
+}) : undefined;
+
 // ── 判定"空"：与 dsh-session-gc 完全一致的规则 ───────────────────────────────
 const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
 const SENSE_EVENTS = ['"user/message"', '"assistant/message"', '"turn/start"'];

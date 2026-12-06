@@ -1,0 +1,20 @@
+{
+  "name": "@local/dsh-task-memory",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "任务级记忆：以任务边界作为压缩单位，关任务时写一张三层保留卡，过程原文另存外部并留指针。",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "meta": {
+    "title": "Task Memory",
+    "description": "任务级记忆：以任务边界作为压缩单位，关任务时写一张三层保留卡，过程原文另存外部并留指针。"
+  }
+}

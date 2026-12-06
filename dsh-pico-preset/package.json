@@ -3,6 +3,6 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Pico all-round mode: standard + PTC + cordis capabilities plus the PicoPhone rig.",
+  "description": "Pico 全能模式：标准能力 + PTC + 创造能力，外加 PicoPhone 台架。",
   "dsh": { "bundle": { "patch": "./cordis.patch.yml" } }
 }

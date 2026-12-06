@@ -1,4 +1,8 @@
-import { test } from 'node:test';
+import { test as __nodeTest } from 'node:test';
+let __pass = 0;
+let __total = 0;
+const test = (name, fn) => { __total += 1; return __nodeTest(name, async (...a) => { const r = await fn(...a); __pass += 1; return r; }); };
+process.on('exit', () => { console.log(`\nRESULT: ${__pass}/${__total} passed`); });
 import assert from 'node:assert/strict';
 import { newState, recordVote, tick, canCommit, pendingTargets } from './index.js';
 
@@ -22,7 +26,7 @@ test('recordVote 只认被通知者，且拒绝必须写理由', () => {
   assert.equal(recordVote(s, 'session-a', 'deny', '  ').error, '拒绝必须附上理由');
 });
 
-test('一票同意后仍未批准；全部同意才批准并给 token', () => {
+test('一票同意后仍未批准；全部同意才批准（不再生成 token）', () => {
   let s = fresh();
   const r1 = recordVote(s, 'session-a', 'allow', undefined, T0 + 1000);
   assert.equal(r1.transition, null);
@@ -32,7 +36,8 @@ test('一票同意后仍未批准；全部同意才批准并给 token', () => {
   const r2 = recordVote(r1.state, 'session-b', 'allow', undefined, T0 + 2000);
   assert.equal(r2.transition, 'approved');
   assert.equal(r2.state.phase, 'approved');
-  assert.ok(r2.state.token && r2.state.token.length > 10);
+  // 2026-11-21 起不再生成 token：一次性由插件记住的状态保证
+  assert.equal(r2.state.token, null);
 });
 
 test('任一拒绝立即 denied，并保留理由', () => {
@@ -63,22 +68,52 @@ test('tick：5 分钟催一次，10 分钟作废', () => {
   assert.equal(at10.state.phase, 'expired');
 });
 
-test('canCommit：状态、token、一次性', () => {
+test('canCommit：只认状态、不看 token（一次性靠状态）', () => {
   const s = fresh();
   assert.equal(canCommit(null, 'x').ok, false);
   assert.equal(canCommit(s, 'x').ok, false);            // 还在 collecting
 
+  // ① 批准后：无参数也能提交
   const approved = recordVote(recordVote(s, 'session-a', 'allow').state, 'session-b', 'allow').state;
-  assert.equal(canCommit(approved, 'wrong').ok, false);
-  assert.equal(canCommit(approved, approved.token).ok, true);
+  assert.equal(canCommit(approved).ok, true);
+  assert.equal(canCommit(approved, '任意旧 token').ok, true);   // 旧 token 被忽略
 
-  const used = { ...approved, tokenUsed: true };
-  assert.equal(canCommit(used, approved.token).ok, false);
+  // ② 提交一次后：状态已 consumed，第二次拒绝
+  const used = { ...approved, tokenUsed: true, phase: 'committed' };
+  assert.equal(canCommit(used).ok, false);
+  assert.match(canCommit(used).error, /已经执行过|不能重复|committed/);
+  // 兼容旧状态：phase 仍是 approved 但 tokenUsed=true
+  assert.equal(canCommit({ ...approved, tokenUsed: true }).ok, false);
+
+  // ③ 收集阶段：拒绝
+  assert.equal(canCommit(s).ok, false);
+  assert.match(canCommit(s).error, /collecting/);
 });
 
-test('批准的 token 超过 10 分钟失效', () => {
+test('批准超过 10 分钟失效', () => {
   const s = fresh();
   const approved = recordVote(recordVote(s, 'session-a', 'allow', undefined, T0).state, 'session-b', 'allow', undefined, T0).state;
-  assert.equal(canCommit(approved, approved.token, T0 + 60_000).ok, true);
-  assert.equal(canCommit(approved, approved.token, T0 + 11 * 60_000).ok, false);
+  assert.equal(canCommit(approved, undefined, T0 + 60_000).ok, true);
+  assert.equal(canCommit(approved, undefined, T0 + 11 * 60_000).ok, false);
+});
+
+test('phase=approved 但还有未表决者 ⇒ 拒绝，并列出未决 id', () => {
+  const s = fresh(['session-a', 'session-b', 'session-c']);
+  // 只投两票就人为把状态标成 approved（模拟状态被外部改坏/老版本残留）
+  const partial = recordVote(recordVote(s, 'session-a', 'allow').state, 'session-b', 'allow').state;
+  const forced = { ...partial, phase: 'approved', approvedAt: new Date(T0).toISOString() };
+
+  // 时间点用 T0+1s，避免被"批准后超过 10 分钟"那条先挡住
+  const gate = canCommit(forced, undefined, T0 + 1000);
+  assert.equal(gate.ok, false);
+  assert.match(gate.error, /未表决/);
+  assert.match(gate.error, /session-c/);          // 一眼能看出谁没投
+  assert.match(gate.error, /1 个会话未表决/);
+
+  // 正常走完表决（全员投完）之后就能提交
+  const s2 = fresh(['session-a', 'session-b']);
+  const done = recordVote(recordVote(s2, 'session-a', 'allow').state, 'session-b', 'allow').state;
+  assert.equal(done.phase, 'approved');
+  assert.equal(pendingTargets(done).length, 0);
+  assert.equal(canCommit(done).ok, true);
 });

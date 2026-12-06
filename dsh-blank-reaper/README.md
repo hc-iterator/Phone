@@ -196,3 +196,11 @@ node index.js --scan           # 只报告：会搬哪些、为什么跳过（�
 | `%DSH_HOME%\dsh-blank-reaper\state.json` | 本插件账本（谁被搬过、用什么方式） |
 | `%DSH_HOME%\dsh-session-trash\trash.json` | 回收站账本（共用的，本插件只追加） |
 | `%DSH_HOME%\trash\blank-reaper\` | 退路通道的物理回收目录 |
+
+## 安装
+
+```powershell
+plugin_manager install_bundle "C:\Users\Chen\Desktop\Pico\PicoPhone\dsh-plugins\dsh-blank-reaper"
+```
+
+装完**重启 DSH** 才生效（插件模块是进程级缓存）。也可以跑 `pwsh -File dsh-plugins\install.ps1 -Plugins dsh-blank-reaper` 一次装好 junction 与挂载行。
