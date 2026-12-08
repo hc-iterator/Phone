@@ -160,7 +160,7 @@ const base = (over = {}) => ({
 {
   const registered = [];
   HUB.apply({ tools: { register: (d) => { registered.push(d.name); return () => {}; } }, effect: (f) => { f(); return () => {}; } });
-  ok('12 apply 注册 hub_list 与 hub_check', JSON.stringify(registered) === JSON.stringify(['hub_list', 'hub_check']), JSON.stringify(registered));
+  ok('12 apply 注册 hub_list / hub_check / hub_scan', JSON.stringify(registered) === JSON.stringify(['hub_list', 'hub_check', 'hub_scan']), JSON.stringify(registered));
 }
 
 fs.rmSync(home, { recursive: true, force: true });

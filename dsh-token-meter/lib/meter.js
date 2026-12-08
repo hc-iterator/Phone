@@ -8,6 +8,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { multiplierAt } from './peak.js';
 
 export const UNIT = 1_000_000;
 
@@ -31,17 +32,28 @@ export function normalizePrices(raw) {
  * 两种上报口径都兼容：
  *   A) inputTokens 已含 cacheReadTokens（常见）→ 缓存部分按 cacheRead 价；
  *   B) cacheReadTokens 单独上报（实测出现过 cache 远大于 input）→ 相加计价。
+ *
+ * 峰谷：`atMs` 给了就按那一刻判峰时，三档（入/出/缓存）**同乘 2**；
+ *       `atMs` 为 null 时按空闲价算（向后兼容老调用）。
+ *       ⚠️ `price` 必须视为**空闲价**：如果调用方给的价已经含峰时倍率，
+ *       就不要再传 atMs，否则会乘两次。
+ *
+ * @param {object} usage 用量
+ * @param {{in:number,out:number,cacheRead:number}} price 空闲价（元/百万 token）
+ * @param {number|null} atMs 调用发生的时刻（毫秒）；null = 不判峰谷
+ * @param {{holidays?:Set<string>}|null} holidayTable 节假日表（可省）
  */
-export function costOf(usage, price) {
+export function costOf(usage, price, atMs = null, holidayTable = null) {
   if (!usage) return null;
   if (!price) return null;
+  const k = atMs === null ? 1 : multiplierAt(atMs, holidayTable);
   const inTok = num(usage.inputTokens);
   const outTok = num(usage.outputTokens);
   const cache = num(usage.cacheReadTokens);
-  if (cache > inTok) {
-    return (inTok * price.in + cache * price.cacheRead + outTok * price.out) / UNIT;
-  }
-  return ((inTok - cache) * price.in + cache * price.cacheRead + outTok * price.out) / UNIT;
+  const base = cache > inTok
+    ? (inTok * price.in + cache * price.cacheRead + outTok * price.out) / UNIT
+    : ((inTok - cache) * price.in + cache * price.cacheRead + outTok * price.out) / UNIT;
+  return base * k;
 }
 
 export function hasUsage(usage) {

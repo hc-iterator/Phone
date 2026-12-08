@@ -7,3 +7,9 @@
         # 直到它推进状态 / 留言 / report_ack；暂停、完成、task_stop 会立即冻结并清账。
         keepAlive: true
         maxRetries: 10
+    # 侧边栏层级树的宿主桥（2026-12-08）：独立条目，只注册 /.dsh-task-tree/data。
+    # 为什么单列一条：树只是视图，桥坏了也不能把任务工具一起带崩；
+    # 两者用同一个包的不同入口（package.json 的 exports.bridge）。
+    - id: dsh-task-manage-tree
+      name: '@local/dsh-task-manage/bridge'
+      config: {}

@@ -11,6 +11,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import * as meter from './lib/meter.js';
+import * as holiday from './lib/holiday.js';
+import * as peakLib from './lib/peak.js';
+import * as modelPrices from './lib/model.js';
 
 export const name = '@local/dsh-token-meter';
 export const inject = { tools: { required: true }, llm: { required: false } };
@@ -58,6 +61,16 @@ export function apply(ctx, config = {}) {
   })();
   const prices = meter.normalizePrices({ ...filePrices, ...(config.prices || {}) });
 
+  /*
+   * 节假日表：只有峰谷判定要用，且**允许缺席**——拿不到就回落"周一到周五算峰时窗口"。
+   * 这里 fire-and-forget 地拉一次，拉回来就替换；失败什么都不做（holiday.js 不抛错）。
+   */
+  let holidayTable = null;
+  const holidayYear = new Date().getFullYear();
+  void holiday.loadYear(holidayYear, { home: process.env.DSH_HOME || '', fetchImpl: config.fetchImpl })
+    .then((t) => { if (t && t.ok) holidayTable = t; })
+    .catch(() => {});
+
   // 日志目录与进程 cwd 解耦：config.logDir > DSH_HOME/debug_logs/token-meter
   const logDir = path.isAbsolute(String(config.logDir || ''))
     ? String(config.logDir)
@@ -67,11 +80,25 @@ export function apply(ctx, config = {}) {
 
   const priceOf = (model) => prices[String(model)] || null;
 
+  /*
+   * 实际价格：先查配置里的精确模型名；没有就用内置分组价（flash / pro）。
+   * 内置价一律是**空闲价**，峰时倍率交给 costOf 的 atMs 去乘，避免乘两次。
+   * 认不出的模型返回 null → 记 unpriced，报告里如实写"未配价"，不猜。
+   */
+  const basePriceOf = (model) => {
+    const configured = priceOf(model);
+    if (configured) return configured;
+    const builtin = modelPrices.priceOf(model, false);
+    return builtin ? { in: builtin.in, out: builtin.out, cacheRead: builtin.cacheRead } : null;
+  };
+
   function recordCall({ provider, model, usage, sessionId, purpose, extra }) {
-    const price = priceOf(model);
-    const cost = meter.costOf(usage, price);
+    const price = basePriceOf(model);
+    const atMs = Date.now();
+    const peak = peakLib.isPeak(atMs, holidayTable);
+    const cost = meter.costOf(usage, price, atMs, holidayTable);
     const entry = {
-      at: new Date().toISOString(),
+      at: new Date(atMs).toISOString(),
       provider: provider || '',
       model: model || '',
       sessionId: sessionId || '',
@@ -83,6 +110,8 @@ export function apply(ctx, config = {}) {
       reasoningTokens: usage ? Number(usage.reasoningTokens) || 0 : 0,
       usageMissing: !meter.hasUsage(usage),
       priced: price !== null,
+      pricingGroup: modelPrices.groupOf(model),
+      peak,
       cost,
       ...(extra || {}),
     };

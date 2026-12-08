@@ -17,11 +17,19 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { validateRegistry, checkCompat, satisfies, parseVersion } from './lib/manifest.js';
+import { buildManifest, buildDocument, inferScopes } from './lib/scan.js';
 
 export const name = 'dsh-plugin-hub';
 export const inject = ['tools'];
 
 const DSH_HOME = process.env.DSH_HOME || path.join(os.homedir(), '.dsh');
+
+/** dsh-plugins 目录：优先环境变量，否则按本文件位置（<root>/dsh-plugins/dsh-plugin-hub/）上推两级。 */
+export function defaultPluginsDir() {
+  if (process.env.DSH_PLUGINS_DIR) return process.env.DSH_PLUGINS_DIR;
+  const here = import.meta.dirname || path.dirname(new URL(import.meta.url).pathname);
+  return path.resolve(here, '..');
+}
 
 /** 清单文件位置（技术细节 B 节：读清单，不广播、不互相探测）。 */
 export function registryFile(dshHome = DSH_HOME) {
@@ -47,6 +55,62 @@ export function loadRegistry(dshHome = DSH_HOME) {
   }
 }
 
+/**
+ * 扫插件目录生成清单（hub_scan 的 IO 部分）。
+ * 每个插件目录读 package.json + index.js + cordis.patch.yml；读不到的跳过并计入 errors（不静默）。
+ */
+export function scanPluginsDir(pluginsDir, { now = Date.now() } = {}) {
+  const dirs = [];
+  let entries = [];
+  try {
+    entries = fs.readdirSync(pluginsDir, { withFileTypes: true });
+  } catch (error) {
+    return { ok: false, error: `插件目录读不到：${pluginsDir}（${(error && error.message) || error}）`, manifests: [], errors: [] };
+  }
+  for (const e of entries) {
+    if (!e.isDirectory()) continue;
+    if (e.name.startsWith('.') || e.name.startsWith('_')) continue;
+    dirs.push(e.name);
+  }
+  const manifests = [];
+  const errors = [];
+  for (const dirName of dirs.sort()) {
+    const dir = path.join(pluginsDir, dirName);
+    const pkgFile = path.join(dir, 'package.json');
+    if (!fs.existsSync(pkgFile)) { errors.push({ name: dirName, error: '没有 package.json' }); continue; }
+    let pkg;
+    try { pkg = JSON.parse(fs.readFileSync(pkgFile, 'utf8')); }
+    catch (error) { errors.push({ name: dirName, error: `package.json 解析失败：${(error && error.message) || error}` }); continue; }
+    // 工具可能定义在 index.js / lib/*.js / tools/*.js 里：都读一遍再抠名字，
+    // 否则把工具放 lib 的插件会被误判成"没有工具 → unknown"。
+    let indexSource = '';
+    const carriers = ['index.js', 'client.js'];
+    for (const sub of ['lib', 'tools', 'src']) {
+      const subDir = path.join(dir, sub);
+      if (!fs.existsSync(subDir)) continue;
+      try {
+        for (const f of fs.readdirSync(subDir)) {
+          if (/\.(m?js)$/.test(f)) carriers.push(path.join(sub, f));
+        }
+      } catch { /* 子目录读不到就跳过 */ }
+    }
+    for (const rel of carriers) {
+      try { indexSource += '\n' + fs.readFileSync(path.join(dir, rel), 'utf8'); } catch { /* 该文件不存在就算了 */ }
+    }
+    manifests.push(buildManifest({ pkg, patchPath: 'cordis.patch.yml', indexSource, dirName, now }));
+  }
+  return { ok: true, manifests, errors };
+}
+
+/** 写清单文件（原子：tmp → rename）。 */
+export function writeRegistry(doc, dshHome = DSH_HOME) {
+  const file = registryFile(dshHome);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.tmp-${process.pid}`;
+  fs.writeFileSync(tmp, JSON.stringify(doc, null, 2), 'utf8');
+  fs.renameSync(tmp, file);
+  return file;
+}
 /** 在已校验清单里找插件（按名字，大小写敏感）。 */
 function findPlugin(accepted, name) {
   return accepted.find((p) => p.name === String(name ?? '').trim()) || null;
@@ -159,6 +223,40 @@ export const TOOLS = [
         target: { name: target.name, version: target.version, major: parseVersion(target.version)?.major ?? null },
         text: lines.join('\n'),
       };
+    },
+  },
+  {
+    name: 'hub_scan',
+    description: 'Scan dsh-plugins/*/package.json and write plugin-registry/manifests.json (name/version/description/capabilityScopes/interfaces/tools). Plugins whose scope cannot be inferred go to "unknown", never dropped.',
+    parameters: {
+      type: 'object', additionalProperties: false,
+      properties: {
+        pluginsDir: { type: 'string', description: '插件目录（默认自动找 dsh-plugins）' },
+        dryRun: { type: 'boolean', description: '只扫描不写文件（默认 false）' },
+      },
+    },
+    output: OUTPUT,
+    execute(args = {}) {
+      const dir = String(args.pluginsDir ?? '').trim() || defaultPluginsDir();
+      const r = scanPluginsDir(dir);
+      if (!r.ok) return { ok: false, error: r.error, text: r.error };
+      const doc = buildDocument(r.manifests);
+      let file = '';
+      if (!args.dryRun) {
+        try { file = writeRegistry(doc); }
+        catch (error) {
+          const msg = `写清单失败：${(error && error.message) || error}`;
+          return { ok: false, error: msg, text: msg };
+        }
+      }
+      const lines = [
+        `扫描 ${dir}`,
+        `插件 ${doc.stats.total} 个：推断出能力域 ${doc.stats.scoped} 个，unknown ${doc.stats.unknown} 个`,
+        file ? `已写入：${file}` : '--dry-run：未写文件',
+      ];
+      if (doc.stats.unknownPlugins.length) lines.push(`unknown（未推断出能力域，仍保留）：${doc.stats.unknownPlugins.join(', ')}`);
+      if (r.errors.length) lines.push(`跳过 ${r.errors.length} 个：${r.errors.map((e) => `${e.name}（${e.error}）`).join('; ')}`);
+      return { ok: true, file, stats: doc.stats, errors: r.errors, manifests: doc.plugins, text: lines.join('\n') };
     },
   },
 ];

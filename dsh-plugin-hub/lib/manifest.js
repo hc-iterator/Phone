@@ -146,6 +146,11 @@ export function validateManifest(raw, label = '(未命名)') {
       capabilityScopes: scopes,
       outOfScope: Array.isArray(raw.outOfScope) ? raw.outOfScope.map(String) : [],
       patch: String(raw.patch).trim(),
+      // 以下为"可展示但非判定必需"的透传字段（hub_scan 产出、hub_list 展示用）
+      description: typeof raw.description === 'string' ? raw.description : '',
+      tools: Array.isArray(raw.tools) ? raw.tools.map(String) : [],
+      interfaces: Array.isArray(raw.interfaces) ? raw.interfaces.map(String) : [],
+      inference: typeof raw.inference === 'string' ? raw.inference : '',
     },
   };
 }

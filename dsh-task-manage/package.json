@@ -6,10 +6,14 @@
   "type": "module",
   "exports": {
     ".": "./index.js",
+    "./bridge": "./bridge.js",
+    "./client": "./client.js",
     "./package.json": "./package.json"
   },
   "files": [
     "index.js",
+    "bridge.js",
+    "client.js",
     "lib",
     "README.md",
     "cordis.patch.yml"
@@ -17,6 +21,10 @@
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true
     }
   }
 }
