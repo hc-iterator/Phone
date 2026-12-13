@@ -1,0 +1,10 @@
+- insert:
+    - id: dsh-memory-primer
+      name: '@local/dsh-memory-primer'
+      config:
+        # 底稿文件；留空用 %DSH_HOME%\memory-primer.md
+        file: ''
+        # 注入字数上限（超出截断并标记）
+        maxChars: 4000
+        # 上下文顺序（数字越小越靠前）
+        order: 20

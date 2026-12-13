@@ -1,0 +1,8 @@
+{
+  "name": "@local/dsh-memory-primer",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "记忆底稿注入：只读、有缓存、有字数上限，把底稿塞进系统提示。",
+  "main": "index.js"
+}
