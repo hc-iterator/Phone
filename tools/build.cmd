@@ -1,5 +1,5 @@
 @echo off
-REM ⚠️ 这是【不运行的副本】：pico_* 工具执行的是 C:\Users\Chen\Desktop\Pico\_picophone_trust\runtime\ 下的同名文件（由 pico_amend/审批同步）。
+REM WARNING: this is the NON-RUNNING copy. pico_* tools execute the file with the same name under C:\Users\Chen\Desktop\Pico\_picophone_trust\runtime\ (synced via pico_amend / approval).
 
 REM ============================================================================
 REM  tools\build.cmd - configure + build the PicoPhone firmware
@@ -16,7 +16,38 @@ REM
 REM  Read debug_logs\build_log.txt to see the result. Last line is BUILD_EXIT=<code>.
 REM ============================================================================
 
+REM  A0-3: explicit repo root via -Repo <path>. Given but missing => error exit.
+REM  Without it we fall back to "%~dp0.." (the runtime copy's parent = trust dir) and warn.
+set "REPO="
+:parse_args
+if "%~1"=="" goto args_done
+if /i "%~1"=="-Repo" goto take_repo
+shift
+goto parse_args
+:take_repo
+if "%~2"=="" goto repo_no_value
+set "REPO=%~2"
+shift
+shift
+goto parse_args
+:repo_no_value
+echo ERROR: -Repo requires a path
+echo BUILD_EXIT=1
+exit /b 1
+:args_done
+if not defined REPO goto repo_fallback
+if not exist "%REPO%\" goto repo_missing
+cd /d "%REPO%"
+echo REPO: %CD%
+goto repo_ready
+:repo_missing
+echo ERROR: -Repo path does not exist: %REPO%
+echo BUILD_EXIT=1
+exit /b 1
+:repo_fallback
 cd /d "%~dp0.."
+echo WARNING: -Repo not given; falling back to derived repo "%CD%"
+:repo_ready
 
 REM  2026-11-20: gcc cannot create temp files under the runtime tree or %TEMP%
 REM  (the sandbox only allows the workspace). build\ is a junction into the real

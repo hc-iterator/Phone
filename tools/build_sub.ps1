@@ -37,10 +37,21 @@ param(
     # 额外传给 cmake 配置阶段的参数（每个元素自带 -D，例：'-DWBOARD_DVI_SM_CLKDIV=8'）
     [string[]]$CacheArgs = @(),
     # 构建目录名。慢扫描档请用 build_slow，免得把全速产物覆盖掉
-    [string]$BuildSub = "build"
+    [string]$BuildSub = "build",
+    # A0-3：仓库根（源码树）。给了就必须存在；没给才按脚本位置推导并警告。
+    [string]$Repo = ""
 )
 $ErrorActionPreference = 'Continue'
-Set-Location (Split-Path -Parent $PSScriptRoot)
+if ($Repo -ne "") {
+    if (-not (Test-Path -LiteralPath $Repo -PathType Container)) {
+        Write-Host "ERROR: -Repo 路径不存在: $Repo" -ForegroundColor Red
+        exit 1
+    }
+    Set-Location -LiteralPath $Repo
+} else {
+    Set-Location (Split-Path -Parent $PSScriptRoot)
+    Write-Warning "未指定 -Repo，按脚本位置推导仓库根: $((Get-Location).Path)（搬家后会失效）"
+}
 
 $cmake = "$env:USERPROFILE\.pico-sdk\cmake\v3.31.5\bin\cmake.exe"
 $ninja = "$env:USERPROFILE\.pico-sdk\ninja\v1.12.1\ninja.exe"
