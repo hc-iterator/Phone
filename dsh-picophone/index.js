@@ -1205,6 +1205,65 @@ function firmwareFingerprint(file) {
   };
 }
 
+/**
+ * 烧写断言（B-1）：把 uf2 交给烧写器之前，在这里拦一次。
+ * 规则与 `_agents\b-flash\tools\flash-assert.ps1` 一一对应（同一套断言，两处可各自独立运行）：
+ *   非空 / 512 整块 / 三魔数 / payloadSize≤476 / 地址落在 XIP 窗口 / 块间不重叠。
+ * 返回 { ok, code, sha256, blocks, problems[] }：
+ *   code 0=通过 3=结构不合规 4=读不到
+ * 非 .uf2 直接放行（code 0, skipped=true）——.elf/.bin 交给原有流程，不在本断言范围内。
+ */
+function assertFirmwareImage(file) {
+  const abs = path.resolve(file);
+  const out = { ok: true, code: 0, file: abs, sha256: '', bytes: 0, blocks: 0, problems: [], skipped: false };
+  if (!existsSync(abs)) { out.ok = false; out.code = 4; out.problems.push(`固件不存在: ${abs}`); return out; }
+  if (path.extname(abs).toLowerCase() !== '.uf2') { out.skipped = true; return out; }
+
+  let buf;
+  try { buf = readFileSync(abs); } catch (e) { out.ok = false; out.code = 4; out.problems.push(`读不到固件: ${String(e && e.message || e)}`); return out; }
+  out.bytes = buf.length;
+  out.sha256 = createHash('sha256').update(buf).digest('hex');
+
+  const BLOCK = 512;
+  const M0 = 0x0A324655, M1 = 0x9E5D5157, ME = 0x0AB16F30;
+  if (buf.length === 0) { out.ok = false; out.code = 3; out.problems.push('文件为空'); return out; }
+  if (buf.length % BLOCK !== 0) {
+    out.ok = false; out.code = 3;
+    out.problems.push(`长度不是 ${BLOCK} 的整数倍（${buf.length} 字节，余 ${buf.length % BLOCK}）`);
+    return out;
+  }
+
+  const ranges = [];
+  for (let o = 0, b = 0; o + BLOCK <= buf.length; o += BLOCK, b += 1) {
+    const m0 = buf.readUInt32LE(o), m1 = buf.readUInt32LE(o + 4), mE = buf.readUInt32LE(o + 508);
+    if (m0 !== M0 || m1 !== M1 || mE !== ME) {
+      out.ok = false; out.code = 3;
+      out.problems.push(`第 ${b} 块魔数不对（${m0.toString(16)}/${m1.toString(16)}/${mE.toString(16)}）`);
+      break;
+    }
+    const addr = buf.readUInt32LE(o + 12), size = buf.readUInt32LE(o + 16);
+    if (size > BLOCK - 32) {
+      out.ok = false; out.code = 3;
+      out.problems.push(`第 ${b} 块 payloadSize=${size} 超过 ${BLOCK - 32}`);
+    }
+    if (addr < 0x10000000 || addr + size > 0x11000000) {
+      out.ok = false; out.code = 3;
+      out.problems.push(`第 ${b} 块地址 0x${addr.toString(16).toUpperCase()}+${size} 超出 XIP 窗口 0x10000000..0x11000000`);
+    }
+    ranges.push({ b, addr, size });
+    out.blocks += 1;
+  }
+  ranges.sort((x, y) => x.addr - y.addr);
+  for (let i = 1; i < ranges.length; i += 1) {
+    const prevEnd = ranges[i - 1].addr + ranges[i - 1].size;
+    if (ranges[i].addr < prevEnd) {
+      out.ok = false; out.code = 3;
+      out.problems.push(`地址重叠：块 ${ranges[i].b}（0x${ranges[i].addr.toString(16).toUpperCase()}）与上一块结束 0x${prevEnd.toString(16).toUpperCase()} 相交`);
+    }
+  }
+  if (out.problems.length > 0) out.ok = false;
+  return out;
+}
 function repoStamp(cfg) {
   const run = (args) => {
     try {
@@ -1840,6 +1899,21 @@ async function opFlash(cfg, args = {}, ctx = {}) {
     return { ok: false, exitCode: null, text: `method=${method} 需要 firmware。` };
   }
 
+  // ── 烧写断言（B-1）：动作即将执行处拦截 ────────────────────────────────────
+  // 位置刻意放在拿锁之前：断言不过就不该占用台架锁，也不必让板子进 BOOTSEL。
+  // 拒绝理由必须带**块号与退出码**，否则现场只能靠猜是"文件坏了"还是"拿错了"。
+  const imageGuard = firmware ? assertFirmwareImage(firmware) : null;
+  if (imageGuard && !imageGuard.ok) {
+    return {
+      ok: false,
+      exitCode: imageGuard.code,
+      guard: { code: imageGuard.code, sha256: imageGuard.sha256, blocks: imageGuard.blocks, problems: imageGuard.problems },
+      text:
+        `烧写前断言未通过，已拒绝（exit=${imageGuard.code}；文件 ${path.basename(firmware)}，${imageGuard.bytes} 字节 / ${imageGuard.blocks} 块）\n` +
+        imageGuard.problems.map((p) => `  - ${p}`).join('\n') +
+        `\n（断言规则见 _agents\\b-flash\\tools\\flash-assert.ps1，两者同一套判定）`,
+    };
+  }
   const lock = acquireRigLock(cfg, `flash ${board || 'dut'} (${method})`, ctx);
   if (!lock.ok) return { ok: false, exitCode: null, text: lock.text };
 
