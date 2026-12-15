@@ -1492,8 +1492,54 @@ function ledgerLine(entry) {
   return `  ${entry.timeText ?? '?'}  ${entry.board ?? '?'}  ${entry.method ?? '?'}  ${entry.ok ? 'OK' : 'FAIL'}  ${fw.name ?? '?'} (${fw.bytes ?? '?'} B, sha ${fw.sha256_16 ?? '?'})  ← ${entry.session ?? '?'}`;
 }
 
+// ── 第 5 步：构建前后指纹（tainted 兜底，§8）────────────────────────────────
+// 发现构建根下所有 .git（目录或 gitfile）：不进 .git 内部、跳过 node_modules；
+// **不跳过 build 目录**（§9 实测有仓库住在 build 里）。
+function discoverGitRepos(root) {
+  const found = [];
+  const walk = (dir) => {
+    let entries;
+    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const ent of entries) {
+      if (ent.name === 'node_modules') continue;
+      if (ent.name === '.git') { found.push(dir); continue; } // 目录或 gitfile 都算；不进去
+      if (ent.isDirectory()) walk(path.join(dir, ent.name));
+    }
+  };
+  walk(root);
+  return found;
+}
+
+function gitText(cfg, dir, args) {
+  // 测试缝：受限环境（DSH 沙箱禁管道）可用 cfg.gitExec 注入执行器；生产路径仍是 execFileSync。
+  if (cfg && typeof cfg.gitExec === 'function') {
+    try { return cfg.gitExec(dir, args); } catch { return null; }
+  }
+  try {
+    return execFileSync('git', [...gitArgsFor(cfg, dir), ...args], { encoding: 'utf8', windowsHide: true, timeout: 30000 });
+  } catch {
+    return null;
+  }
+}
+
+/** 构建根指纹：每个仓取 HEAD + status --porcelain -uall 的哈希，再整体哈希。 */
+function fingerprintBuildTree(cfg, root = cfg.repo) {
+  const repos = discoverGitRepos(root).sort();
+  const items = repos.map((dir) => {
+    const head = gitText(cfg, dir, ['rev-parse', 'HEAD']);
+    const status = gitText(cfg, dir, ['status', '--porcelain', '-uall']);
+    return {
+      dir,
+      head: head === null ? null : head.trim(),
+      statusHash: status === null ? null : createHash('sha256').update(status).digest('hex'),
+    };
+  });
+  const hash = createHash('sha256').update(JSON.stringify(items)).digest('hex');
+  return { hash, repos: items };
+}
+
 // 把构建来源写进产物目录，让"板上跑的是哪份"有据可查
-function writeBuildInfo(cfg, dir, target, ctx) {
+function writeBuildInfo(cfg, dir, target, ctx, fingerprintInfo = null) {
   const info = {
     target,
     builtAt: new Date().toISOString(),
@@ -1503,6 +1549,13 @@ function writeBuildInfo(cfg, dir, target, ctx) {
     session: currentSessionId(ctx),
     profile: cfg.profileName || '',
   };
+  if (fingerprintInfo) {
+    info.tainted = fingerprintInfo.tainted === true;
+    info.fingerprint = {
+      before: fingerprintInfo.before ? { hash: fingerprintInfo.before.hash, repos: fingerprintInfo.before.repos } : null,
+      after: fingerprintInfo.after ? { hash: fingerprintInfo.after.hash, repos: fingerprintInfo.after.repos } : null,
+    };
+  }
   try {
     mkdirSync(dir, { recursive: true });
     writeFileSync(path.join(dir, 'build_info.txt'), `${JSON.stringify(info, null, 2)}\n`, 'utf8');
@@ -1514,7 +1567,7 @@ function writeBuildInfo(cfg, dir, target, ctx) {
 
 function buildInfoText(info) {
   const src = info?.source ?? {};
-  return `${src.branch ?? '?'}@${src.head ?? '?'}${src.dirty ? '(脏)' : '(干净)'} · ${src.subject ?? ''} · 构建于 ${info?.builtAt ?? '?'}`;
+  return `${src.branch ?? '?'}@${src.head ?? '?'}${src.dirty ? '(脏)' : '(干净)'} · ${src.subject ?? ''} · 构建于 ${info?.builtAt ?? '?'}${info?.tainted ? ' · TAINTED' : ''}`;
 }
 
 // ---------------------------------------------------------------- BOOTSEL 盘身份（#6）
@@ -1985,7 +2038,10 @@ async function opBuild(cfg, args = {}, ctx = {}) {
     // ⚠️ 构建【不进沙箱】：实测沙箱下 cmake configure 会 AF 崩（CMAKE_EXIT=-1073741819 = 0xC0000005），
     //    外层 BUILD_EXIT 还被 ninja 的 "no work to do" 洗成 0 ⇒ 假成功（项目自己的老坑）。
     //    增量时又可能侥幸通过 ⇒ 表现为"有时崩有时过"，比稳定失败更坏。证据：台架接口沙箱化说明.md §三.9 与外部复核。
+    const fpBefore = fingerprintBuildTree(cfg, cwd);
     const res = await runProjectScript(cfg, script, [], { cwd, timeoutMs });
+    const fpAfter = fingerprintBuildTree(cfg, cwd);
+    const tainted = JSON.stringify(fpBefore) !== JSON.stringify(fpAfter);
     const logPath = path.join(cwd, 'debug_logs', 'build_log.txt');
     let fullLog = '';
     try {
@@ -1993,7 +2049,7 @@ async function opBuild(cfg, args = {}, ctx = {}) {
     } catch {
       fullLog = '';
     }
-    const info = res.ok ? writeBuildInfo(cfg, path.join(cwd, 'build'), 'root', ctx) : null;
+    const info = res.ok ? writeBuildInfo(cfg, path.join(cwd, 'build'), 'root', ctx, { tainted, before: fpBefore, after: fpAfter }) : null;
     const errors = res.ok ? [] : firstErrors(`${fullLog}\n${res.stdout}\n${res.stderr}`);
     const extra = {
       日志尾部: `\n${tailFile(logPath, 40, cfg)}`,
@@ -2005,6 +2061,7 @@ async function opBuild(cfg, args = {}, ctx = {}) {
       delete extra.产物;
     }
     if (info) extra['构建来源（已落 build/build_info.txt）'] = buildInfoText(info);
+    if (info && info.tainted) extra['tainted'] = '构建前后源码指纹不一致 ⇒ 产物标 tainted（烧写默认拒绝，force 才放行）';
     if (errors.length > 0) extra['首批错误'] = `\n  ${errors.join('\n  ')}`;
     return { ok: res.ok, exitCode: res.exitCode, text: describeRun('build.cmd (根工程)', res, cfg, extra), json: { target: 'root', ok: res.ok, errors, buildInfo: info } };
   }
@@ -2017,13 +2074,17 @@ async function opBuild(cfg, args = {}, ctx = {}) {
   }
   const script = path.join(cwd, 'tools', 'build_sub.ps1');
   // ⚠️ 同上：子工程构建也不进沙箱（它内部要走 cmake configure + 捕获原生输出）。
+  const fpBefore = fingerprintBuildTree(cfg, cwd);
   const res = await runProjectScript(cfg, script, scriptArgs, { cwd, timeoutMs });
+  const fpAfter = fingerprintBuildTree(cfg, cwd);
+  const tainted = JSON.stringify(fpBefore) !== JSON.stringify(fpAfter);
   const outDir = path.join(cwd, target, buildSub);
-  const info = res.ok ? writeBuildInfo(cfg, outDir, target, ctx) : null;
+  const info = res.ok ? writeBuildInfo(cfg, outDir, target, ctx, { tainted, before: fpBefore, after: fpAfter }) : null;
   const errors = res.ok ? [] : firstErrors(`${res.stdout}\n${res.stderr}`);
   const extra = { 产物: `\n${listUf2(outDir)}` };
   if (res.spawnError) delete extra.产物; // 同上：没跑起来就别摆旧产物
   if (info) extra['构建来源（已落 build_info.txt）'] = buildInfoText(info);
+  if (info && info.tainted) extra['tainted'] = '构建前后源码指纹不一致 ⇒ 产物标 tainted（烧写默认拒绝，force 才放行）';
   if (errors.length > 0) extra['首批错误'] = `\n  ${errors.join('\n  ')}`;
   return { ok: res.ok, exitCode: res.exitCode, text: describeRun(`build_sub.ps1 ${target} (${buildSub})`, res, cfg, extra), json: { target, buildSub, ok: res.ok, errors, buildInfo: info } };
 }
@@ -2082,6 +2143,25 @@ async function opFlash(cfg, args = {}, ctx = {}) {
   }
   if (!firmware && method !== 'backdoor' && method !== 'auto') {
     return { ok: false, exitCode: null, text: `method=${method} 需要 firmware。` };
+  }
+
+  // ── 第 5 步：tainted 兜底（§8）——默认拒绝；force 才放行并记账 ───────────────
+  let taintedInfo = null;
+  if (firmware) {
+    try {
+      const rawInfo = readFileSync(path.join(path.dirname(firmware), 'build_info.txt'), 'utf8');
+      const parsedInfo = JSON.parse(rawInfo);
+      if (parsedInfo && parsedInfo.tainted === true) taintedInfo = parsedInfo;
+    } catch { /* 没有 build_info.txt 或读不出来 ⇒ 不按 tainted 处理 */ }
+  }
+  if (taintedInfo && !force) {
+    return {
+      ok: false,
+      exitCode: null,
+      text: `固件被标记为 tainted：构建前后源码指纹不一致（${path.basename(firmware)} 旁的 build_info.txt）。\n`
+        + '默认拒绝烧写；确认要用带 force（force:true / --force）调用才放行，并记入烧写账本。',
+      json: { tainted: true, buildInfo: taintedInfo },
+    };
   }
 
   // ── 烧写断言（B-1）：动作即将执行处拦截 ────────────────────────────────────
@@ -2147,6 +2227,8 @@ async function opFlash(cfg, args = {}, ctx = {}) {
     profile: cfg.profileName || '',
     pid: process.pid,
     attempts,
+    tainted: Boolean(taintedInfo),
+    taintedBypass: Boolean(taintedInfo && force),
   };
   const logged = appendFlashLedger(cfg, entry);
 
@@ -2157,6 +2239,7 @@ async function opFlash(cfg, args = {}, ctx = {}) {
     账本: logged ? `已追加 ${ledgerFilePath(cfg)}` : '(账本写入失败)',
     盘身份: `\n${volume.text}`,
   };
+  if (taintedInfo && force) extra['tainted'] = '已带 force 放行（已记入烧写账本）';
   if (!ok && method === 'auto') {
     extra['下一步'] = 'backdoor 与 picotool 都没成 ⇒ 需要人按 BOOTSEL（本台架没引出 RUN 脚，按钮是唯一救援）';
   }
@@ -3271,6 +3354,12 @@ export const _test = {
   resolveGuardPath,
   lockedPathsOf,
   buildWriteGuard,
+  // 第 5 步：指纹 / tainted
+  discoverGitRepos,
+  fingerprintBuildTree,
+  writeBuildInfo,
+  opFlash,
+  opBuild,
 };
 
 
