@@ -13,7 +13,7 @@ description: User-authored persona preset: how the assistant should talk, think,
 
 正文**只有一份**，在：
 
-`DeepSeekCode\docs\用户预设：对话风格.md`
+`docs\用户预设：对话风格.md`
 
 那份文档是用户手写原文的逐字录入（文件已设只读），**本文件不抄第二份**——避免两处内容日后分叉。调用时直接读那份文档即可。
 
