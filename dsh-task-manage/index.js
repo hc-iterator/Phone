@@ -29,8 +29,16 @@ import {
   fuseMeta, allowedNextActions, previewGoal, matchesStatus, shouldKeepAlive, shouldNudgeNow, resolveKeepAlive, canCreateTask, ownerShort, canChangeOwner,
 } from './lib/task.js';
 import { attachHost as attachWorkerHost, isPaused as isWorkerPaused } from './lib/workers.js';
+// 12-15 接线：三个 12-08 遗留模块（与 workers.js 同层，先把模块装进来；
+// 工具层怎么接见同目录《接线待拍板.md》）
+import * as roundsLib from './lib/rounds.js';
+import * as workspaceLib from './lib/workspace.js';
+import * as rateLib from './lib/rate.js';
 
 export const name = '@local/dsh-task-manage';
+
+/** rate.js 的插件级限速状态（apply 时创建；调用点待拍板） */
+let RATE_STATE = null;
 export const inject = { tools: { required: true } };
 
 const DSH_HOME = process.env.DSH_HOME || path.join(os.homedir(), '.dsh');
@@ -594,6 +602,14 @@ function dirStats(abs) {
 
 export function apply(ctx, config = {}) {
   activeCtx = ctx;
+  // ── 三模块接线（2026-12-15）──────────────────────────────────────────────
+  // 与 workers.js 的 attachHost 同一层：把模块装进 index.js、让宿主可达。
+  // 但 rounds/workspace/rate 三个模块**都不依赖宿主 ctx**（无 attachHost 语义），
+  // 所以这里只做「建一份插件级状态」；真正接到工具上还缺三个决定，见《接线待拍板.md》：
+  //   · rounds.js  与现有 task_round（round.js，按任务）是两套模型（按 commitname），动作名撞车；
+  //   · workspace.js 没有对应工具名，且 perm 表没有它的动作位；
+  //   · rate.js 是纯逻辑，谁调 pmTake / 谁持状态都没定。
+  RATE_STATE = rateLib.createState();
   attachWorkerHost(ctx);   // task_worker 的暂停/恢复要调宿主 sessionController.cancel
 
   // ── 身份提示词注入（启动快照语义：改了设置必须重启 DSH 才生效）──
@@ -1528,7 +1544,7 @@ export function apply(ctx, config = {}) {
 }
 
 /** 供自测复用（不依赖 ctx） */
-export const _internals = { TOOLS, load, save, STATE_FILE, newTask, statusLine, buildInboxMessage };
+export const _internals = { TOOLS, load, save, STATE_FILE, newTask, statusLine, buildInboxMessage, roundsLib, workspaceLib, rateLib, rateState: () => RATE_STATE };
 
 /** 身份注入相关的自测入口 */
 export const _identity = { BOOT_IDENTITY, IDENTITY_DEFAULTS, readIdentitySettings, identityTextFor, buildIdentitySnapshot, IDENTITY_SETTINGS_DIR };
