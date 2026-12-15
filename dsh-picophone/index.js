@@ -375,6 +375,97 @@ function findBuildConflict(states, candidate) {
   return { conflict: false };
 }
 
+// ── C-3：ToolGuard（§7）—— 构建期间禁止改 buildDir / 待编源码 ────────────────
+// 规则：递归扫工具参数里所有字符串，凡"像路径"（含 / \ 或盘符）的参与判定；
+// 归一化（小写、\→/、合并 //、去尾 /）；相对路径按调用会话 cwd 解析；
+// 命中：p === locked || p.startsWith(locked + '/')（纯字符串前缀，不用正则）。
+
+/** 看起来像路径的字符串（含分隔符或盘符）。 */
+function looksLikePathString(s) {
+  const t = String(s ?? '');
+  if (!t) return false;
+  return t.includes('/') || t.includes('\\') || /^[A-Za-z]:/.test(t);
+}
+
+/** 递归收集参数里的路径样式字符串。 */
+function collectStringPaths(value, out = []) {
+  if (typeof value === 'string') {
+    if (looksLikePathString(value)) out.push(value);
+    return out;
+  }
+  if (Array.isArray(value)) {
+    for (const v of value) collectStringPaths(v, out);
+    return out;
+  }
+  if (value && typeof value === 'object') {
+    for (const k of Object.keys(value)) collectStringPaths(value[k], out);
+  }
+  return out;
+}
+
+/** 守卫用归一化：小写、\→/、合并 //、去尾部 /。 */
+function guardNormalizePath(p) {
+  let s = String(p ?? '').replace(/\\/g, '/').toLowerCase();
+  s = s.replace(/\/+/g, '/');
+  while (s.length > 1 && s.endsWith('/')) s = s.slice(0, -1);
+  return s;
+}
+
+/** 调用会话的 cwd：优先 agent.session.header.cwd，取不到退回插件 root。 */
+function sessionCwdOf(execution, cfg) {
+  try {
+    const a = execution && execution.agent;
+    const cwd = a && ((a.session && a.session.header && a.session.header.cwd)
+      || (a.ctx && a.ctx.session && a.ctx.session.header && a.ctx.session.header.cwd));
+    if (cwd) return String(cwd);
+  } catch { /* ignore */ }
+  return cfg && cfg.root ? cfg.root : process.cwd();
+}
+
+/** 解析成归一化绝对路径；盘符/根开头按绝对，否则按 cwd 解析。 */
+function resolveGuardPath(raw, cwd) {
+  const s = String(raw ?? '');
+  if (/^[A-Za-z]:[\\/]/.test(s) || s.startsWith('/') || s.startsWith('\\')) return guardNormalizePath(s);
+  return guardNormalizePath(path.resolve(cwd, s));
+}
+
+/** 一条构建状态锁住的路径：buildDir + pinned；configure 阶段连整个 repo 目录也算锁定。 */
+function lockedPathsOf(state) {
+  const out = [];
+  if (!state) return out;
+  if (state.buildDir) out.push(guardNormalizePath(state.buildDir));
+  if (Array.isArray(state.pinned)) for (const p of state.pinned) if (p) out.push(guardNormalizePath(p));
+  if (state.phase === 'configure' && state.repo) out.push(guardNormalizePath(state.repo));
+  return out;
+}
+
+/**
+ * ToolGuard 主体：返回拒绝理由字符串，或 undefined（放行）。
+ * 读状态文件失败不抛（守卫失败只记日志，不把工具全拦死）。
+ */
+function buildWriteGuard(cfg, execution) {
+  try {
+    const states = listBuildStates();
+    if (states.length === 0) return undefined;
+    const paths = collectStringPaths(execution && execution.arguments);
+    if (paths.length === 0) return undefined;
+    const cwd = sessionCwdOf(execution, cfg);
+    for (const raw of paths) {
+      const p = resolveGuardPath(raw, cwd);
+      for (const st of states) {
+        for (const locked of lockedPathsOf(st)) {
+          if (p === locked || p.startsWith(`${locked}/`)) {
+            return `构建占用：${locked} 正在 ${st.phase || '?'}（会话 ${st.sessionId || '?'}），拒绝写入 ${p}`;
+          }
+        }
+      }
+    }
+  } catch (err) {
+    if (cfg && cfg.logger && typeof cfg.logger.warn === 'function') cfg.logger.warn(`dsh-picophone: build guard THREW ${err && err.message}`);
+  }
+  return undefined;
+}
+
 const ANSI_RE = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
 
 /** PowerShell 的 Write-Host 颜色在重定向后仍会留下 ANSI 转义，去掉它免得污染上下文。 */
@@ -1773,7 +1864,7 @@ async function opStatus(cfg, args = {}, ctx = {}) {
   parts.push('== 构建状态（C-2） ==');
   if (builds.length === 0) parts.push('  （无构建状态文件）');
   for (const b of builds) {
-    parts.push(`  ${String(b.phase || '?').padEnd(9)} ${b.buildDir || '?'}  会话=${b.sessionId || '?'}  pid=${b.pid ?? '?'}  startedAt=${b.startedAt ?? '?'}`);
+    parts.push(`  ${String(b.phase || '?').padEnd(9)} ${b.buildDir || '?'}  会话=${b.sessionId || '?'}  pid=${b.pid ?? '?'}  startedAt=${b.startedAt ?? '?'}  pinned=${Array.isArray(b.pinned) ? b.pinned.length : 0}`);
   }
 
   const home = process.env.USERPROFILE || '';
@@ -3100,6 +3191,19 @@ export async function apply(ctx, rawConfig) {
     ctx.effect(() => ctx.tools.register(definition), `dsh-picophone: ${definition.name}`);
   }
 
+  // ---- C-3：ToolGuard（§7）—— 构建期间禁止改 buildDir / 待编源码 ------------
+  if (ctx.tools && typeof ctx.tools.guard === 'function') {
+    try {
+      ctx.effect(() => {
+        const dispose = ctx.tools.guard((execution) => buildWriteGuard(cfg, execution));
+        return typeof dispose === 'function' ? dispose : () => {};
+      }, 'dsh-picophone: build guard');
+      if (ctx.logger && typeof ctx.logger.info === 'function') ctx.logger.info('dsh-picophone: build guard 已挂载 (tools.guard)');
+    } catch (err) {
+      if (ctx.logger && typeof ctx.logger.warn === 'function') ctx.logger.warn(`dsh-picophone: 注册 build guard 失败: ${err && err.message}`);
+    }
+  }
+
   // ---- 系统提示注入（让"新来的 AI"一睁眼就知道这套接口该怎么用）-------------
   // 用 ctx.inject（**不是**直接 ctx.systemPrompt.section()）：
   //   systemPrompt 服务没挂载时**静默不生效** ⇒ 绝不会因为注入失败而把整个插件带崩 ✗
@@ -3160,6 +3264,13 @@ export const _test = {
   removeBuildState,
   listBuildStates,
   findBuildConflict,
+  // C-3 守卫
+  looksLikePathString,
+  collectStringPaths,
+  guardNormalizePath,
+  resolveGuardPath,
+  lockedPathsOf,
+  buildWriteGuard,
 };
 
 
