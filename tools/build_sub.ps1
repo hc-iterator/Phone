@@ -67,6 +67,44 @@ foreach ($f in @($cmake, $ninja, $sdk, $pt)) {
 
 $buildDir = "$Project\$BuildSub"
 
+# ── C-1: 阶段状态文件（%DSH_HOME%\picophone-build\<repo hash>.json）────────────
+$stateDsh = if ($env:DSH_HOME) { $env:DSH_HOME } else { Join-Path $env:USERPROFILE '.dsh' }
+$stateDir = Join-Path $stateDsh 'picophone-build'
+$stateRepo = (Resolve-Path -LiteralPath (Get-Location).Path).Path
+$stateNorm = $stateRepo.Replace('\','/').ToLowerInvariant()
+$stateSha = [Security.Cryptography.SHA256]::Create()
+$stateHex = -join ($stateSha.ComputeHash([Text.Encoding]::UTF8.GetBytes($stateNorm)) | ForEach-Object { $_.ToString('x2') })
+$stateKey = $stateHex.Substring(0,16)
+$stateFile = Join-Path $stateDir ($stateKey + '.json')
+$stateStartedAt = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+$stateBuildDir = Join-Path $stateRepo $buildDir
+function Write-BuildState([string]$Phase) {
+    try {
+        New-Item -ItemType Directory -Force -Path $stateDir | Out-Null
+        $obj = [ordered]@{ repo=$stateRepo; buildDir=$stateBuildDir; phase=$Phase; sessionId=[string]$env:DSH_SESSION_ID; pid=$PID; startedAt=$stateStartedAt; pinned=@() }
+        $json = $obj | ConvertTo-Json -Compress
+        $tmp = Join-Path $stateDir ($stateKey + '.tmp-' + $PID)
+        [IO.File]::WriteAllText($tmp, $json, (New-Object Text.UTF8Encoding($false)))
+        Move-Item -LiteralPath $tmp -Destination $stateFile -Force
+    } catch {
+        Write-Host "WARN: 写构建状态失败: $($_.Exception.Message)" -ForegroundColor Yellow
+    }
+}
+function Remove-BuildState {
+    try { if (Test-Path -LiteralPath $stateFile) { Remove-Item -LiteralPath $stateFile -Force -ErrorAction SilentlyContinue } } catch {}
+}
+if ($env:PICOPHONE_BUILD_STATE_DRYRUN) {
+    Write-BuildState 'configure'
+    if ($env:PICOPHONE_BUILD_STATE_DRYRUN -eq 'configure') {
+        Write-Host "STATE_FILE=$stateFile"
+        exit 0
+    }
+    Write-BuildState 'ninja'
+    if ($env:PICOPHONE_BUILD_STATE_DRYRUN -eq 'cleanup') { Remove-BuildState }
+    Write-Host "STATE_FILE=$stateFile"
+    exit 0
+}
+
 switch ($Project) {
     'probe_rp2040'  { $platform = 'rp2040';       $board = 'pico';                       $exe = 'probe_rp2040' }
     'wboard_dvi'    { $platform = 'rp2350-arm-s'; $board = 'waveshare_rp2350_plus_16mb'; $exe = 'dvi_min' }
@@ -92,6 +130,8 @@ New-Item -ItemType Directory -Force $logDir | Out-Null
 $log = Join-Path $logDir ("build_{0}{1}.txt" -f $Project, ($BuildSub -replace '^build$',''))
 
 # ── 配置（经 cmd /c 重定向到文件，避开沙箱的管道禁区）───────────────────────
+Write-BuildState 'configure'
+try {
 Write-Host "=== 配置 $Project ($platform / $board) -> $buildDir ===" -ForegroundColor Cyan
 $cfgParts = @(
     "`"$cmake`""
@@ -118,6 +158,7 @@ if ($cfgExit -ne 0) {
 }
 
 # ── 编译 ───────────────────────────────────────────────────────────────────
+Write-BuildState 'ninja'
 Write-Host "=== 编译 ===" -ForegroundColor Cyan
 $buildCmd = "`"$cmake`" --build $buildDir"
 if ($Target) { $buildCmd += " --target $Target" }
@@ -148,3 +189,6 @@ if (-not $NoUf2) {
 Write-Host "=== 产物 ===" -ForegroundColor Cyan
 Get-ChildItem "$buildDir" -Filter '*.uf2' -ErrorAction SilentlyContinue |
     ForEach-Object { "  {0,-24} {1,8} B  {2}" -f $_.Name, $_.Length, $_.LastWriteTime }
+} finally {
+    Remove-BuildState
+}
