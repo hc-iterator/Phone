@@ -109,7 +109,10 @@ set CFG=%ERRORLEVEL%
 
 echo. >> "%LOG%"
 echo ==== ninja build ==== >> "%LOG%"
+"%NINJA%" -C build -n -v > "build\.tmp\pending.txt" 2>&1
+set "PB_PENDING_FILE=%CD%\build\.tmp\pending.txt"
 call :write_state ninja
+if defined PB_PENDING_FILE del "%PB_PENDING_FILE%" > nul 2>&1
 "%NINJA%" -C build >> "%LOG%" 2>&1
 set BLD=%ERRORLEVEL%
 call :clear_state
@@ -130,7 +133,7 @@ exit /b 0
 REM ---- C-1: phase state file helpers (ASCII only) ---------------------------
 :write_state
 set "PB_PHASE=%~1"
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$dsh=$env:DSH_HOME; if(-not $dsh){$dsh=Join-Path $env:USERPROFILE '.dsh'}; $repo=(Resolve-Path -LiteralPath (Get-Location).Path).Path; $norm=$repo.Replace('\','/').ToLowerInvariant(); $sha=[Security.Cryptography.SHA256]::Create(); $hex=-join ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($norm)) | ForEach-Object { $_.ToString('x2') }); $id=$hex.Substring(0,16); $dir=Join-Path $dsh 'picophone-build'; New-Item -ItemType Directory -Force -Path $dir | Out-Null; $cpid=$PID; try { $p=Get-CimInstance Win32_Process -Filter ('ProcessId='+$PID) -ErrorAction Stop; if($p){$cpid=[int]$p.ParentProcessId} } catch { $cpid=$PID }; $started=$env:PB_STARTED; if(-not $started){$started=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()}; $buildDirAbs=Join-Path $repo 'build'; $obj=@{repo=$repo; buildDir=$buildDirAbs; phase=$env:PB_PHASE; sessionId=[string]$env:DSH_SESSION_ID; pid=[int]$cpid; startedAt=[int64]$started; pinned=@()}; $json=$obj | ConvertTo-Json -Compress; $tmp=Join-Path $dir ($id+'.tmp-'+$PID); [IO.File]::WriteAllText($tmp,$json,(New-Object Text.UTF8Encoding($false))); Move-Item -LiteralPath $tmp -Destination (Join-Path $dir ($id+'.json')) -Force"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$dsh=$env:DSH_HOME; if(-not $dsh){$dsh=Join-Path $env:USERPROFILE '.dsh'}; $repo=(Resolve-Path -LiteralPath (Get-Location).Path).Path; $norm=$repo.Replace('\','/').ToLowerInvariant(); $sha=[Security.Cryptography.SHA256]::Create(); $hex=-join ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($norm)) | ForEach-Object { $_.ToString('x2') }); $id=$hex.Substring(0,16); $dir=Join-Path $dsh 'picophone-build'; New-Item -ItemType Directory -Force -Path $dir | Out-Null; $cpid=$PID; try { $p=Get-CimInstance Win32_Process -Filter ('ProcessId='+$PID) -ErrorAction Stop; if($p){$cpid=[int]$p.ParentProcessId} } catch { $cpid=$PID }; $started=$env:PB_STARTED; if(-not $started){$started=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()}; $buildDirAbs=Join-Path $repo 'build'; $pinned=@(); $pf=$env:PB_PENDING_FILE; if($env:PB_PHASE -eq 'ninja' -and $pf -and (Test-Path -LiteralPath $pf)){ try { $txt=Get-Content -Raw -LiteralPath $pf; if($txt){ $ms=[regex]::Matches($txt,'\S+\.(?:c|cc|cpp|cxx|h|hh|hpp|hxx|s|S|asm)\b'); foreach($m in $ms){ $x=$m.Value; if(-not [IO.Path]::IsPathRooted($x)){ $x=Join-Path $buildDirAbs $x }; $full=[IO.Path]::GetFullPath($x); if($pinned -notcontains $full){ $pinned+=$full } } } } catch {} }; $obj=@{repo=$repo; buildDir=$buildDirAbs; phase=$env:PB_PHASE; sessionId=[string]$env:DSH_SESSION_ID; pid=[int]$cpid; startedAt=[int64]$started; pinned=@($pinned)}; $json=$obj | ConvertTo-Json -Compress; $tmp=Join-Path $dir ($id+'.tmp-'+$PID); [IO.File]::WriteAllText($tmp,$json,(New-Object Text.UTF8Encoding($false))); Move-Item -LiteralPath $tmp -Destination (Join-Path $dir ($id+'.json')) -Force"
 goto :eof
 
 :clear_state

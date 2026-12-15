@@ -78,10 +78,28 @@ $stateKey = $stateHex.Substring(0,16)
 $stateFile = Join-Path $stateDir ($stateKey + '.json')
 $stateStartedAt = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
 $stateBuildDir = Join-Path $stateRepo $buildDir
+$PendingFile = $null
+function Get-PendingPinned([string]$File, [string]$BuildDirAbs) {
+    $out = @()
+    if (-not $File -or -not (Test-Path -LiteralPath $File)) { return $out }
+    try {
+        $txt = Get-Content -Raw -LiteralPath $File -ErrorAction Stop
+        if (-not $txt) { return $out }
+        foreach ($m in [regex]::Matches($txt, '\S+\.(?:c|cc|cpp|cxx|h|hh|hpp|hxx|s|S|asm)\b')) {
+            $x = $m.Value
+            if (-not [IO.Path]::IsPathRooted($x)) { $x = Join-Path $BuildDirAbs $x }
+            try { $full = [IO.Path]::GetFullPath($x) } catch { continue }
+            if ($out -notcontains $full) { $out += $full }
+        }
+    } catch {}
+    return $out
+}
 function Write-BuildState([string]$Phase) {
     try {
         New-Item -ItemType Directory -Force -Path $stateDir | Out-Null
-        $obj = [ordered]@{ repo=$stateRepo; buildDir=$stateBuildDir; phase=$Phase; sessionId=[string]$env:DSH_SESSION_ID; pid=$PID; startedAt=$stateStartedAt; pinned=@() }
+        $pinned = @()
+        if ($Phase -eq 'ninja' -and $PendingFile) { $pinned = Get-PendingPinned $PendingFile $stateBuildDir }
+        $obj = [ordered]@{ repo=$stateRepo; buildDir=$stateBuildDir; phase=$Phase; sessionId=[string]$env:DSH_SESSION_ID; pid=$PID; startedAt=$stateStartedAt; pinned=@($pinned) }
         $json = $obj | ConvertTo-Json -Compress
         $tmp = Join-Path $stateDir ($stateKey + '.tmp-' + $PID)
         [IO.File]::WriteAllText($tmp, $json, (New-Object Text.UTF8Encoding($false)))
@@ -99,6 +117,7 @@ if ($env:PICOPHONE_BUILD_STATE_DRYRUN) {
         Write-Host "STATE_FILE=$stateFile"
         exit 0
     }
+    if ($env:PICOPHONE_PENDING_FILE) { $PendingFile = $env:PICOPHONE_PENDING_FILE }
     Write-BuildState 'ninja'
     if ($env:PICOPHONE_BUILD_STATE_DRYRUN -eq 'cleanup') { Remove-BuildState }
     Write-Host "STATE_FILE=$stateFile"
@@ -158,6 +177,9 @@ if ($cfgExit -ne 0) {
 }
 
 # ── 编译 ───────────────────────────────────────────────────────────────────
+New-Item -ItemType Directory -Force -Path $stateDir | Out-Null
+$PendingFile = Join-Path $stateDir ('pending-' + $PID + '.txt')
+cmd /c ("`"$ninja`" -C `"$stateBuildDir`" -n -v > `"$PendingFile`" 2>&1")
 Write-BuildState 'ninja'
 Write-Host "=== 编译 ===" -ForegroundColor Cyan
 $buildCmd = "`"$cmake`" --build $buildDir"
@@ -191,4 +213,7 @@ Get-ChildItem "$buildDir" -Filter '*.uf2' -ErrorAction SilentlyContinue |
     ForEach-Object { "  {0,-24} {1,8} B  {2}" -f $_.Name, $_.Length, $_.LastWriteTime }
 } finally {
     Remove-BuildState
+    if ($PendingFile) {
+        try { Remove-Item -LiteralPath $PendingFile -Force -ErrorAction SilentlyContinue } catch {}
+    }
 }
