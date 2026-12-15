@@ -14,6 +14,7 @@ import * as meter from './lib/meter.js';
 import * as holiday from './lib/holiday.js';
 import * as peakLib from './lib/peak.js';
 import * as modelPrices from './lib/model.js';
+import { estimateMessage, estimateText, tokenMeterService } from './lib/estimate.js';
 
 export const name = '@local/dsh-token-meter';
 export const inject = { tools: { required: true }, llm: { required: false } };
@@ -309,4 +310,23 @@ export function apply(ctx, config = {}) {
   for (const def of [statusTool, reportTool, calibrateTool]) {
     ctx.effect(() => ctx.tools.register(def), `dsh-token-meter: ${def.name}`);
   }
+
+  // ── tokenMeter 服务 ────────────────────────────────────────────────────────
+  // 官方 dsh-compaction-tool-result-pruner 的 `static inject = ['tokenMeter']`
+  // 就是找这个服务名，并调用 ctx.tokenMeter.estimateMessage(message)。
+  // 只提供估算，不改变本插件原有计量/计价行为。
+  if (typeof ctx.provide === 'function') {
+    ctx.effect(() => {
+      ctx.provide('tokenMeter', tokenMeterService);
+      return () => {
+        // 插件卸载时把服务撤掉，免得留下半个 tokenMeter 让 pruner 误以为可用。
+        try { if (typeof ctx.unprovide === 'function') ctx.unprovide('tokenMeter'); } catch { /* 忽略 */ }
+      };
+    }, 'dsh-token-meter: tokenMeter 服务');
+  } else if (typeof ctx.logger?.warn === 'function') {
+    // 老宿主没有 provide：如实说一声，而不是假装服务已存在。
+    ctx.logger.warn('[token-meter] 当前宿主不支持 ctx.provide，tokenMeter 服务未注册（pruner 会保持 inactive）');
+  }
 }
+
+export { estimateMessage, estimateText, tokenMeterService };

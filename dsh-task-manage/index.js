@@ -28,6 +28,7 @@ import {
   validateCreate, validatePatch, roleOf, canChangeStatus, transition, view, charLen, LIMITS,
   fuseMeta, allowedNextActions, previewGoal, matchesStatus, shouldKeepAlive, shouldNudgeNow, resolveKeepAlive, canCreateTask, ownerShort, canChangeOwner,
 } from './lib/task.js';
+import { attachHost as attachWorkerHost, isPaused as isWorkerPaused } from './lib/workers.js';
 
 export const name = '@local/dsh-task-manage';
 export const inject = { tools: { required: true } };
@@ -593,6 +594,7 @@ function dirStats(abs) {
 
 export function apply(ctx, config = {}) {
   activeCtx = ctx;
+  attachWorkerHost(ctx);   // task_worker 的暂停/恢复要调宿主 sessionController.cancel
 
   // ── 身份提示词注入（启动快照语义：改了设置必须重启 DSH 才生效）──
   for (const [sid, text] of buildIdentitySnapshot()) BOOT_IDENTITY.set(sid, text);
