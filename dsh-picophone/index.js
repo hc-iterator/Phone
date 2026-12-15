@@ -27,6 +27,7 @@ import {
   openSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -429,6 +430,41 @@ function resolveGuardPath(raw, cwd) {
   return guardNormalizePath(path.resolve(cwd, s));
 }
 
+// ── 守卫 realpath（junction / 符号链接 / 8.3 短名 / 全角字符）────────────────
+// 全角字符（全角 ASCII U+FF01–FF5E、表意空格 U+3000、全角符号）直接拒：
+// 它们不是 Windows 路径分隔符，但肉眼混在路径里容易让判定跑偏 ⇒ 一律当"可疑路径"拒掉。
+const FULLWIDTH_CHAR_RE = /[\u3000\uFF01-\uFF5E\uFFE0-\uFFE6]/;
+
+function hasFullwidthChar(s) {
+  return FULLWIDTH_CHAR_RE.test(String(s ?? ''));
+}
+
+/**
+ * 真实路径解析：junction / 符号链接 → realpathSync；8.3 短名（如 PROGRA~1）顺带解掉。
+ * 目标可能还不存在（写新文件）⇒ 取"最长存在的祖先"做 realpath，再把剩余段拼回去。
+ * 失败时退回归一化原路径（不抛，守卫不能反过来弄崩工具调用）。
+ */
+function realGuardPath(absPath) {
+  const native = typeof realpathSync.native === 'function' ? realpathSync.native : realpathSync;
+  const absolute = path.resolve(String(absPath ?? ''));
+  try {
+    return guardNormalizePath(native(absolute));
+  } catch { /* 目标不存在，继续找存在的祖先 */ }
+  let probe = absolute;
+  const tail = [];
+  for (let i = 0; i < 64; i += 1) {
+    const parent = path.dirname(probe);
+    if (parent === probe) break;
+    tail.unshift(path.basename(probe));
+    probe = parent;
+    try {
+      const realParent = native(probe);
+      return guardNormalizePath(path.join(realParent, ...tail));
+    } catch { /* 继续往上 */ }
+  }
+  return guardNormalizePath(absolute);
+}
+
 /** 一条构建状态锁住的路径：buildDir + pinned；configure 阶段连整个 repo 目录也算锁定。 */
 function lockedPathsOf(state) {
   const out = [];
@@ -451,11 +487,19 @@ function buildWriteGuard(cfg, execution) {
     if (paths.length === 0) return undefined;
     const cwd = sessionCwdOf(execution, cfg);
     for (const raw of paths) {
+      if (hasFullwidthChar(raw)) {
+        return `构建守卫：路径含全角字符，拒绝（请改成半角路径）：${raw}`;
+      }
       const p = resolveGuardPath(raw, cwd);
+      // 判定前先做真实路径解析：junction / 符号链接 → 目标；8.3 短名 → 长名。
+      const rp = realGuardPath(p);
       for (const st of states) {
         for (const locked of lockedPathsOf(st)) {
-          if (p === locked || p.startsWith(`${locked}/`)) {
-            return `构建占用：${locked} 正在 ${st.phase || '?'}（会话 ${st.sessionId || '?'}），拒绝写入 ${p}`;
+          const lockedReal = realGuardPath(locked);
+          const hit = (l) => p === l || p.startsWith(`${l}/`) || rp === l || rp.startsWith(`${l}/`);
+          if (hit(locked) || hit(lockedReal)) {
+            const shown = rp !== p ? `${rp}（realpath of ${p}）` : p;
+            return `构建占用：${locked} 正在 ${st.phase || '?'}（会话 ${st.sessionId || '?'}），拒绝写入 ${shown}`;
           }
         }
       }
@@ -3352,6 +3396,8 @@ export const _test = {
   collectStringPaths,
   guardNormalizePath,
   resolveGuardPath,
+  realGuardPath,
+  hasFullwidthChar,
   lockedPathsOf,
   buildWriteGuard,
   // 第 5 步：指纹 / tainted
