@@ -58,7 +58,7 @@ ok('1 apply() 不因重名抛错', bootError === null, bootError ? bootError.mes
 ok('2 注册表无重名', duplicates.length === 0, duplicates.join(','));
 ok('3 五个新工具都在', ['task_manage', 'task_worker', 'task_round', 'task_board', 'task_repo'].every((n) => registered.includes(n)), registered.join(','));
 ok('4 旧名各注册一次（别名壳）', ['task_create', 'task_update', 'task_status', 'task_list', 'task_stop'].every((n) => registered.filter((x) => x === n).length === 1), registered.join(','));
-ok('5 注册数量 = 5 新 + 5 别名', registered.length === 10, String(registered.length));
+ok('5 注册数量 = 10 + task_workdir + task_rounds + task_workspace = 13', registered.length === 13, String(registered.length));
 
 // ⑤ 旧名通过 action 走通
 const defs = Object.fromEntries(registered.map((n) => [n, null]));
