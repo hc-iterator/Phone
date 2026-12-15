@@ -291,6 +291,90 @@ function resolveConfig(raw) {
   return cfg;
 }
 
+// ── C-2：构建状态表（只读文件 + 前缀重叠判定；这轮不接 ToolGuard）──────────────
+// 文件由 build.cmd / build_sub.ps1 写：%DSH_HOME%\picophone-build\<repo key>.json
+// key = SHA256(小写、/ 分隔的绝对 repo 路径) 的前 16 位 hex（与脚本侧同一算法）。
+
+function buildStateDir() {
+  const home = process.env.DSH_HOME || path.join(process.env.USERPROFILE || process.env.HOME || '.', '.dsh');
+  return path.join(home, 'picophone-build');
+}
+
+/** 归一化：解析绝对路径、小写、/ 分隔、去尾部 /。 */
+function normalizeBuildPath(p) {
+  let s = path.resolve(String(p ?? '')).replace(/\\/g, '/').toLowerCase();
+  while (s.length > 1 && s.endsWith('/')) s = s.slice(0, -1);
+  return s;
+}
+
+function buildRepoKey(repo) {
+  return createHash('sha256').update(normalizeBuildPath(repo), 'utf8').digest('hex').slice(0, 16);
+}
+
+function buildStateFile(repo) {
+  return path.join(buildStateDir(), `${buildRepoKey(repo)}.json`);
+}
+
+/** §4.3 前缀重叠：相等或一方在另一方目录之下（按路径段比较：build ≠ build2）。 */
+function pathsOverlap(a, b) {
+  const x = normalizeBuildPath(a);
+  const y = normalizeBuildPath(b);
+  if (!x || !y) return false;
+  return x === y || x.startsWith(`${y}/`) || y.startsWith(`${x}/`);
+}
+
+/** 原子写（tmp → rename）。 */
+function writeBuildState(entry) {
+  const dir = buildStateDir();
+  mkdirSync(dir, { recursive: true });
+  const file = buildStateFile(entry.repo);
+  const tmp = `${file}.tmp-${process.pid}`;
+  writeFileSync(tmp, JSON.stringify(entry, null, 2), 'utf8');
+  renameSync(tmp, file);
+  return file;
+}
+
+function removeBuildState(repo) {
+  try { unlinkSync(buildStateFile(repo)); return true; } catch { return false; }
+}
+
+/** 读全部状态文件；坏文件跳过（不能把 pico_status 弄崩）。 */
+function listBuildStates() {
+  const dir = buildStateDir();
+  const out = [];
+  let names = [];
+  try { names = readdirSync(dir).filter((n) => n.endsWith('.json')); } catch { return out; }
+  for (const name of names) {
+    try {
+      const j = JSON.parse(readFileSync(path.join(dir, name), 'utf8'));
+      if (j && typeof j === 'object') out.push({ ...j, file: path.join(dir, name) });
+    } catch { /* ignore */ }
+  }
+  return out;
+}
+
+/**
+ * 冲突判定（§4.2 / §4.3）：
+ *   · buildDir 之间重叠 ⇒ 冲突（build 目录独占）；
+ *   · 任一方是 configure 且二者 repo 重叠 ⇒ 冲突（configure 独占整个项目文件夹）；
+ *   · 源码钉住（pinned）相同不算冲突——源码是共享只读的。
+ * 返回 { conflict, reason?, owner? }。
+ */
+function findBuildConflict(states, candidate) {
+  for (const other of states || []) {
+    if (!other) continue;
+    if (candidate.file && other.file && candidate.file === other.file) continue; // 自己
+    if (pathsOverlap(candidate.buildDir, other.buildDir)) {
+      return { conflict: true, reason: 'buildDir 重叠（目录独占）', owner: other };
+    }
+    const configure = candidate.phase === 'configure' || other.phase === 'configure';
+    if (configure && pathsOverlap(candidate.repo, other.repo)) {
+      return { conflict: true, reason: 'configure 独占项目文件夹', owner: other };
+    }
+  }
+  return { conflict: false };
+}
+
 const ANSI_RE = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
 
 /** PowerShell 的 Write-Host 颜色在重定向后仍会留下 ANSI 转义，去掉它免得污染上下文。 */
@@ -1682,6 +1766,16 @@ async function opStatus(cfg, args = {}, ctx = {}) {
   parts.push(`agents    : ${existsSync(path.join(cfg.root, '_agents')) ? readdirSync(path.join(cfg.root, '_agents')).join(', ') : '(无)'}`);
   json.paths = { root: cfg.root, repo: cfg.repo, tempRoot: cfg.tempRoot, warnings: cfg.pathWarnings ?? [] };
 
+  // C-2：构建状态表（build.cmd / build_sub.ps1 写的阶段状态文件）
+  const builds = listBuildStates();
+  json.builds = builds;
+  parts.push('');
+  parts.push('== 构建状态（C-2） ==');
+  if (builds.length === 0) parts.push('  （无构建状态文件）');
+  for (const b of builds) {
+    parts.push(`  ${String(b.phase || '?').padEnd(9)} ${b.buildDir || '?'}  会话=${b.sessionId || '?'}  pid=${b.pid ?? '?'}  startedAt=${b.startedAt ?? '?'}`);
+  }
+
   const home = process.env.USERPROFILE || '';
   const tools = {
     cmake: path.join(home, '.pico-sdk', 'cmake', cfg.toolVersions.cmake, 'bin', 'cmake.exe'),
@@ -3056,6 +3150,16 @@ export const _test = {
   trustFilePath,
   trustDirIsSafe,
   relTo,
+  // C-2 构建状态表
+  buildStateDir,
+  buildRepoKey,
+  buildStateFile,
+  normalizeBuildPath,
+  pathsOverlap,
+  writeBuildState,
+  removeBuildState,
+  listBuildStates,
+  findBuildConflict,
 };
 
 
