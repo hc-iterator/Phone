@@ -19,7 +19,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 
-import { can as permCan } from './lib/perm.js';
+import { can as permCan, PERMISSION_TABLE } from './lib/perm.js';
 import { next as roundNext, ahead as roundAhead, back as roundBack, statusLine as roundStatusLine } from './lib/round.js';
 import { attachRepo, recordCommit, addCheckpoint, repoStatus, branchNameFor, rewind as repoRewind } from './lib/repo.js';
 
@@ -648,6 +648,46 @@ export function apply(ctx, config = {}) {
   };
   const plain = (v) => JSON.parse(JSON.stringify(v));
 
+  // ── 2026-12-15 接线：全局身份标签（task_rounds / task_workspace 用）─────
+  // role 不取自 args：PM 来自管理员名单 / session-settings；tester / worker 来自任务卡的登记。
+  const globalTags = (actor) => {
+    const tags = new Set();
+    if (isPMOrApprover(actor)) { tags.add('pm'); tags.add('approver'); tags.add('member'); }
+    const tasks = Object.values((load().tasks) || {});
+    if (tasks.some((x) => x && x.roles && x.roles.tester === actor)) { tags.add('tester'); tags.add('worker'); tags.add('member'); }
+    else if (tasks.some((x) => x && (x.boundSession === actor || (Array.isArray(x.members) && x.members.includes(actor))))) { tags.add('worker'); tags.add('member'); }
+    return tags;
+  };
+  const globalAllow = (actor, key) => {
+    const row = PERMISSION_TABLE[key];
+    if (!row) return false;
+    const tags = globalTags(actor);
+    return row.allow.some((r) => tags.has(r));
+  };
+  const roleOfCaller = (actor) => {
+    const tags = globalTags(actor);
+    if (tags.has('pm')) return 'pm';
+    if (tags.has('tester')) return 'tester';
+    if (tags.has('worker')) return 'worker';
+    return 'other';
+  };
+  /** 派活类动作的 PM 限速（15 次/分钟，滑动窗口）；只有 pmTake 没过才返回拒绝对象。 */
+  const rateAllow = (actor) => {
+    if (!RATE_STATE) return null;
+    const r = rateLib.pmTake(RATE_STATE, { actor, now: Date.now() });
+    if (r && r.ok === false) return { ok: false, code: r.code || 'rate_limited', text: String(r.error || 'rate_limited') };
+    return null;
+  };
+  const RATE_GATED = {
+    task_manage: ['create', 'update', 'stop', 'cancel'],
+    task_board: ['create', 'delete'],
+    task_worker: ['create'],
+  };
+  const rateGate = (tool, action, actor) => {
+    if (!(RATE_GATED[tool] || []).includes(action)) return null;
+    return rateAllow(actor);
+  };
+
   const defWorkdir = {
     name: 'task_workdir',
     description: 'Manage worker work folders under agents/ (PM only): create / bind / transfer / delete / list. Names are folder names; paths never escape agents/.',
@@ -863,6 +903,8 @@ export function apply(ctx, config = {}) {
       const actor = actorOf(exec);
       if (!actor) return { ok: false, text: '拿不到调用者会话 id，拒绝执行' };
       const action = String((args && args.action) || '');
+      const limited = rateGate('task_manage', action, actor);
+      if (limited) return limited;
       const state = load();
 
       if (action === 'list' || action === 'find') {
@@ -1069,6 +1111,8 @@ export function apply(ctx, config = {}) {
             // 2026-12-05 口径：能力挂在既有 action 下；spawn 只作废弃别名转发到 create
             const deprecatedAlias = action === 'spawn';
             if (deprecatedAlias) action = 'create';
+      const limited = rateGate('task_worker', action, actor);
+      if (limited) return limited;
       const state = load();
 
       if (action === 'list' || action === 'find') {
@@ -1104,6 +1148,10 @@ export function apply(ctx, config = {}) {
           task.boundSession = sid;
           task.boundAt = Date.now();
           task.updatedAt = Date.now();
+          // 2026-12-15 接线（rate.js）：派活即记 running，供 Worker 排队 / 让位计算用
+          if (RATE_STATE) {
+            try { rateLib.markRunning(RATE_STATE, { projectId: task.id || task.name, workerId: String(sid || ''), now: Date.now() }); } catch { /* 记账失败不影响派活 */ }
+          }
         };
 
         if (!who) {
@@ -1314,6 +1362,8 @@ export function apply(ctx, config = {}) {
         || (legacy && args.id && !args.text ? 'delete' : '')
         || 'list');
       if (legacy && args.task && !args.name) args.name = args.task;
+      const limited = rateGate('task_board', action, actor);
+      if (limited) return limited;
 
       if (action === 'delete') {
         const id = String((args && args.id) || '');
@@ -1481,7 +1531,87 @@ export function apply(ctx, config = {}) {
     },
   });
 
-  const NEW_DEFS = [defManage, defWorker, defRound, defBoard, defRepo, defWorkdir];
+  // ── task_rounds（2026-12-15 接线：lib/rounds.js，按 commitname）─────────────
+  // 与 task_round（lib/round.js，按任务）**不是同一套模型**：动作同名但键不同，
+  // 用户拍板走 (b) 新工具，不动 task_round。role 按现有权限/身份推（globalTags），
+  // 不接受 args.role 自报。
+  const defRounds = {
+    name: 'task_rounds',
+    description: 'Round records keyed by commitname (lib/rounds.js): new/find/delete/state/ahead/back/rollback. Role is derived from the permission/identity table, never from args.role.',
+    parameters: {
+      type: 'object', additionalProperties: false,
+      properties: {
+        action: { type: 'string', enum: ['new', 'find', 'delete', 'state', 'ahead', 'back', 'rollback'], description: '要执行的动作' },
+        commitname: { type: 'string', description: '轮次键（new/state/ahead/back/rollback 必填）' },
+        name: { type: 'string', description: '轮次名（可选；也可用于 find）' },
+        stage: { type: 'string', enum: ['exploring', 'coding', 'testing'], description: 'ahead/back：哪个阶段' },
+        to: { type: 'string', description: 'rollback：回退到哪个 commitname' },
+        message: { type: 'string', description: 'ahead/back：说明，≤200 字' },
+        nameRe: { type: 'string', description: 'find：名称正则' },
+        time: { type: 'string', description: 'find：时间过滤' },
+        limit: { type: 'number', description: 'find：最多返回几条（默认 50）' },
+      },
+      required: ['action'],
+    },
+    output,
+    async execute(args, exec) {
+      const actor = actorOf(exec);
+      if (!actor) return { ok: false, text: '拿不到调用者会话 id，拒绝执行' };
+      const action = String((args && args.action) || '');
+      if (!globalAllow(actor, 'task_rounds.' + action)) return { ok: false, code: 'denied', text: 'action 不合法' };
+      const role = roleOfCaller(actor);
+      let r;
+      if (action === 'new') r = roundsLib.createRound({ commitname: args && args.commitname, name: args && args.name, by: actor });
+      else if (action === 'find') r = roundsLib.find({ commitname: args && args.commitname, name: args && args.name, nameRe: args && args.nameRe, time: args && args.time, limit: args && args.limit });
+      else if (action === 'delete') r = roundsLib.remove({ commitname: args && args.commitname, name: args && args.name, role });
+      else if (action === 'state') r = roundsLib.state({ commitname: args && args.commitname, name: args && args.name });
+      else if (action === 'ahead') r = roundsLib.ahead({ commitname: args && args.commitname, name: args && args.name, stage: args && args.stage, role, by: actor, now: Date.now() });
+      else if (action === 'back') r = roundsLib.back({ commitname: args && args.commitname, name: args && args.name, stage: args && args.stage, role, by: actor, message: String((args && args.message) || ''), now: Date.now() });
+      else if (action === 'rollback') r = roundsLib.rollback({ commitname: args && args.commitname, name: args && args.name, to: args && args.to, by: actor, now: Date.now() });
+      else return { ok: false, text: '未知动作 ' + action };
+      if (!r || r.ok === false) return { ok: false, code: (r && r.code) || 'rejected', text: String((r && (r.error || r.code)) || '被拒绝'), detail: r };
+      return { ok: true, result: r, role, text: JSON.stringify(r) };
+    },
+  };
+
+  // ── task_workspace（2026-12-15 接线：lib/workspace.js）─────────────────────
+  // 手稿 P02：init★/clean★/delete★/push★ = PM；find★☆ = PM + Tester。
+  // codeDir 来源：args.codeDir → config.codeDir → config.repo\code → 当前目录\code（配置项）。
+  const defWorkspace = {
+    name: 'task_workspace',
+    description: 'Workspace records (lib/workspace.js): init/clean/find/delete/push. ★ actions are PM only; find is also allowed for Tester. codeDir defaults to config.repo\\code (configurable).',
+    parameters: {
+      type: 'object', additionalProperties: false,
+      properties: {
+        action: { type: 'string', enum: ['init', 'clean', 'find', 'delete', 'push'], description: '要执行的动作' },
+        name: { type: 'string', description: '工作区名（init 必填；clean/find/delete/push 定位用）' },
+        id: { type: 'string', description: 'workspaceid（4 位十六进制）' },
+        codeDir: { type: 'string', description: 'init：要克隆的 code 子库路径（缺省用配置）' },
+        nameRe: { type: 'string', description: 'find：名称正则' },
+        time: { type: 'string', description: 'find：时间过滤' },
+      },
+      required: ['action'],
+    },
+    output,
+    async execute(args, exec) {
+      const actor = actorOf(exec);
+      if (!actor) return { ok: false, text: '拿不到调用者会话 id，拒绝执行' };
+      const action = String((args && args.action) || '');
+      if (!globalAllow(actor, 'task_workspace.' + action)) return { ok: false, code: 'denied', text: 'action 不合法' };
+      const codeDir = String((args && args.codeDir) || config.codeDir || (config.repo ? path.join(config.repo, 'code') : path.join(process.cwd(), 'code')));
+      let r;
+      if (action === 'init') r = workspaceLib.init({ name: args && args.name, codeDir, now: Date.now() });
+      else if (action === 'clean') r = workspaceLib.clean({ name: args && args.name, id: args && args.id, now: Date.now() });
+      else if (action === 'find') r = workspaceLib.find({ name: args && args.name, id: args && args.id, nameRe: args && args.nameRe, time: args && args.time });
+      else if (action === 'delete') r = workspaceLib.remove({ name: args && args.name, id: args && args.id });
+      else if (action === 'push') r = workspaceLib.push({ name: args && args.name, id: args && args.id, now: Date.now() });
+      else return { ok: false, text: '未知动作 ' + action };
+      if (!r || r.ok === false) return { ok: false, code: (r && r.code) || 'rejected', text: String((r && (r.error || r.code)) || '被拒绝'), detail: r };
+      return { ok: true, result: r, codeDir, text: JSON.stringify(r) };
+    },
+  };
+
+  const NEW_DEFS = [defManage, defWorker, defRound, defBoard, defRepo, defWorkdir, defRounds, defWorkspace];
   const newDefsByName = Object.fromEntries(NEW_DEFS.map((d) => [d.name, d]));
 
   const ALIAS_DEFS = [
