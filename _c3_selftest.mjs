@@ -4,6 +4,7 @@
  */
 
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -105,6 +106,57 @@ console.log('[4] apply 注册 ctx.tools.guard');
   ok('guard 已注册', typeof captured === 'function');
   const denial = captured({ arguments: { file_path: path.join(BUILD, 'x') }, agent: { session: { header: { cwd: REPO } } } });
   ok('注册后的 guard 能拒写', typeof denial === 'string' && /正在 ninja/.test(denial), String(denial));
+}
+
+console.log('[5] 守卫 realpath：junction / 8.3 短名 / 全角字符');
+{
+  const RA = fs.mkdtempSync(path.join(os.tmpdir(), 'c3-real-'));
+  const realBuild = path.join(RA, 'real', 'build');
+  fs.mkdirSync(realBuild, { recursive: true });
+  const link = path.join(RA, 'junction-build');
+  let junctionOk = true;
+  try { fs.symlinkSync(realBuild, link, 'junction'); } catch { junctionOk = false; }
+  const ge = (p) => ({ arguments: { file_path: p }, agent: { session: { header: { cwd: RA } } } });
+
+  // 5a: 锁的是真实目录；写入路径走 junction ⇒ realpath 后必须命中（旧实现命中不了）
+  if (junctionOk) {
+    T.writeBuildState({ repo: RA, buildDir: realBuild, phase: 'ninja', sessionId: 's-re', pid: 1, startedAt: 1, pinned: [] });
+    const r = T.buildWriteGuard({ root: RA }, ge(path.join(link, 'x.o')));
+    ok('junction 绕路被拒（realpath 命中真实 buildDir）', typeof r === 'string' && /正在 ninja/.test(r), String(r));
+    // 5a-2: 反过来，锁的是 junction 路径，写入走真实路径 → 也要拒
+    T.writeBuildState({ repo: RA, buildDir: link, phase: 'ninja', sessionId: 's-re', pid: 1, startedAt: 1, pinned: [] });
+    const r2 = T.buildWriteGuard({ root: RA }, ge(path.join(realBuild, 'y.o')));
+    ok('锁 junction 路径、写真实路径也被拒', typeof r2 === 'string', String(r2));
+    T.removeBuildState(RA);
+  } else {
+    console.log('  (junction 创建不可用，跳过)');
+  }
+
+  // 5b: 8.3 短名（用 cmd 的 %~sI 取真实短名）
+  const longDir = path.join(RA, 'ShortNameDirectoryWithLongName');
+  fs.mkdirSync(longDir, { recursive: true });
+  const snFile = path.join(RA, 'short-name.txt');
+  const line = `for %I in ("${longDir}") do @echo %~sI > "${snFile}"`;
+  spawnSync('cmd', ['/d', '/s', '/c', `"${line}"`], { stdio: 'ignore', windowsHide: true, windowsVerbatimArguments: true });
+  let shortDir = '';
+  try { shortDir = fs.readFileSync(snFile, 'utf8').trim(); } catch {}
+  if (shortDir && shortDir.toLowerCase() !== longDir.toLowerCase()) {
+    T.writeBuildState({ repo: RA, buildDir: longDir, phase: 'ninja', sessionId: 's-re', pid: 1, startedAt: 1, pinned: [] });
+    const r = T.buildWriteGuard({ root: RA }, ge(path.join(shortDir, 'z.o')));
+    ok('8.3 短名路径被解成长名并命中', typeof r === 'string' && /正在 ninja/.test(r), `${shortDir} :: ${r}`);
+    ok('realGuardPath 返回长名', T.realGuardPath(path.join(shortDir, 'z.o')).includes(T.guardNormalizePath(longDir)), T.realGuardPath(path.join(shortDir, 'z.o')));
+    T.removeBuildState(RA);
+  } else {
+    console.log('  (本卷无 8.3 短名，跳过)');
+  }
+
+  // 5c: 全角字符直接拒（哪怕不在任何锁目录里）
+  T.writeBuildState({ repo: RA, buildDir: realBuild, phase: 'ninja', sessionId: 's-re', pid: 1, startedAt: 1, pinned: [] });
+  const fullWidth = path.join(RA, 'a\uFF0Fb.txt');
+  const rf = T.buildWriteGuard({ root: RA }, ge(fullWidth));
+  ok('含全角字符的路径直接拒（理由带 全角）', typeof rf === 'string' && /全角/.test(rf), String(rf));
+  T.removeBuildState(RA);
+  fs.rmSync(RA, { recursive: true, force: true });
 }
 
 console.log(`\n全部通过：${passed} 项`);
