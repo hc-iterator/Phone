@@ -41,8 +41,9 @@ export const name = 'dsh-picophone';
 export const inject = ['tools'];
 
 // ── 插件页配置（Config schema）：镜像 DEFAULTS，键与默认值逐项一致 ────────────
-// 只放"改了就真生效"的项；root/repo/tempRoot/lockPath/git* /trustDir 这些留空即自动推导的
-// 路径项故意不暴露（在界面上填错会把整个台架指到空气）。devices 含各板序列号，也留给 patch。
+// 只放"改了就真生效"的项。repo / trustDir 现在可以显式写死（A0 路径配置化）：
+//   给了且存在 ⇒ 直接用；给了但不存在 ⇒ 拒绝并列出找过的路径；没给 ⇒ 才允许旧推导（打 WARN）。
+// 路径项仍是可选：留空 = 保持旧的相对推导，兼容老 profile。
 // 工作区插件不在 dsh 的 node_modules 里，裸包名 @deepseek-ai/schemastery 解析不到，
 // 所以按 dsh 安装位置用绝对 file:// 动态导入；解析失败就退化成"没有 schema"（插件照常运行）。
 const __schema = await (async () => {
@@ -64,6 +65,10 @@ export const Config = __schema ? __schema.object({
     .description('单次命令回给模型的输出上限（字符），超出只留尾部。'),
   extraPath: __schema.array(__schema.string()).default([])
     .description('额外注入子进程 PATH 的目录；留空 = 自动探测 ~\\.pico-sdk 下的工具链。'),
+  repo: __schema.string().default('')
+    .description('项目文件夹的绝对路径（A0）。留空 = 按 root 推导（搬家后会失效）；给了但不存在会直接报错，不会回落。'),
+  trustDir: __schema.string().default('')
+    .description('审批文件夹的绝对路径（必须在工作区之外，A0）。留空 = 工作区父目录下推导（会 WARN）；给了但不存在会直接报错。'),
   toolVersions: __schema.dict(__schema.string()).default({
     cmake: 'v3.31.5',
     ninja: 'v1.12.1',
@@ -219,11 +224,52 @@ function discoverToolDirs(cfg) {
 
 // ---------------------------------------------------------------- 基础工具
 
+/** 目录存在性（不含"同名文件"）。 */
+function isDirectory(p) {
+  try { return statSync(p).isDirectory(); } catch { return false; }
+}
+
+/**
+ * A0 显式路径解析：配置给了就必须存在，**绝不回落到推导**。
+ * 依次尝试：原样 / 相对 root 解析 / 相对 cwd 解析；全部不存在 ⇒ 抛错并列出找过的路径。
+ */
+function resolveExplicitPath(label, raw, root) {
+  const value = String(raw ?? '').trim();
+  const tried = [];
+  const push = (p) => { const abs = path.resolve(p); if (!tried.includes(abs)) tried.push(abs); };
+  if (path.isAbsolute(value)) push(value);
+  else { push(path.join(root, value)); push(value); }
+  for (const abs of tried) if (isDirectory(abs)) return abs;
+  throw new Error(
+    `${label} 配置为 "${value}"，但以下路径都不存在：\n${tried.map((p) => `  - ${p}`).join('\n')}\n`
+    + '（显式配置不会回落；请修正路径，或删掉该项改用推导路径）',
+  );
+}
+
+/** 旧推导路径的 WARN：写进 cfg.pathWarnings（供 pico_status 显示），同时打到 stderr。 */
+function warnDerivedPath(label, resolved, cfg) {
+  const text = `正在使用推导路径 ${resolved}，搬家后会失效，建议在 profile 里写死 repo/trustDir`;
+  if (!Array.isArray(cfg.pathWarnings)) cfg.pathWarnings = [];
+  cfg.pathWarnings.push(`[${label}] ${text}`);
+  try { console.warn(`[dsh-picophone] WARN ${label}: ${text}`); } catch { /* 没控制台也不影响 */ }
+  return text;
+}
+
 function resolveConfig(raw) {
   const given = raw && typeof raw === 'object' ? raw : {};
   const cfg = { ...DEFAULTS, ...given };
   cfg.root = path.resolve(String(cfg.root));
-  cfg.repo = path.resolve(String(cfg.repo ?? path.join(cfg.root, 'DeepSeekCode')));
+  cfg.pathWarnings = [];
+
+  // A0-1：repo（项目文件夹）——显式 git 配置优先，绝不回落
+  const explicitRepo = typeof given.repo === 'string' ? given.repo.trim() : '';
+  if (explicitRepo !== '') {
+    cfg.repo = resolveExplicitPath('repo', explicitRepo, cfg.root);
+  } else {
+    cfg.repo = path.resolve(path.join(cfg.root, 'DeepSeekCode'));
+    warnDerivedPath('repo', cfg.repo, cfg);
+  }
+
   cfg.tempRoot = path.resolve(String(cfg.tempRoot ?? tmpdir()));
   cfg.devices = { ...DEFAULTS.devices, ...(given.devices ?? {}) };
   cfg.allowExec = Array.isArray(cfg.allowExec) ? cfg.allowExec.map((s) => String(s).toLowerCase()) : DEFAULTS.allowExec;
@@ -233,8 +279,15 @@ function resolveConfig(raw) {
   cfg.gitSslCa = cfg.gitSslCa ?? path.join(cfg.root, 'dsh-plugins', '.certs', 'watt-ca.pem');
   cfg.gitTokenFile = cfg.gitTokenFile ?? path.join(dshHome, '.git-token');
   cfg.gitCredentialsFile = cfg.gitCredentialsFile ?? path.join(dshHome, '.git-credentials');
-  // 沙箱之外脚本的信任清单：默认放在【工作区的父目录】下（沙箱里的 Agent 写不到那里）
-  cfg.trustDir = cfg.trustDir ?? path.join(path.dirname(path.resolve(cfg.root)), '_picophone_trust');
+
+  // A0-1：trustDir（审批文件夹）——显式配置优先，绝不回落；安全判定（不能在工作区内）交给 trustDirIsSafe
+  const explicitTrust = typeof given.trustDir === 'string' ? given.trustDir.trim() : '';
+  if (explicitTrust !== '') {
+    cfg.trustDir = resolveExplicitPath('trustDir', explicitTrust, cfg.root);
+  } else {
+    cfg.trustDir = path.resolve(path.join(path.dirname(path.resolve(cfg.root)), '_picophone_trust'));
+    warnDerivedPath('trustDir', cfg.trustDir, cfg);
+  }
   return cfg;
 }
 
@@ -477,6 +530,31 @@ function relToRoot(cfg, file) {
   return path.relative(cfg.root, file).split(path.sep).join('/');
 }
 
+/** 相对某个基准目录的 / 分隔键（A0-2：基准可能来自清单的 root 字段）。 */
+function relTo(base, file) {
+  return path.relative(base, file).split(path.sep).join('/');
+}
+
+const trustRootWarned = new Set();
+
+/**
+ * A0-2：信任清单的基准目录。
+ *   · 清单顶层写了 "root": "<绝对路径>" ⇒ 用它解析相对键；
+ *   · 没写 ⇒ 按旧规则（工作区根）解析，并 WARN（每个清单文件只警告一次）。
+ */
+function trustBase(cfg, manifest) {
+  const raw = manifest && typeof manifest.root === 'string' ? manifest.root.trim() : '';
+  if (raw) return path.resolve(raw);
+  if (manifest) {
+    const key = path.resolve(trustFilePath(cfg));
+    if (!trustRootWarned.has(key)) {
+      trustRootWarned.add(key);
+      warnDerivedPath('trusted-scripts.root', cfg.root, cfg);
+    }
+  }
+  return cfg.root;
+}
+
 function sha256Of(file) {
   try {
     return createHash('sha256').update(readFileSync(file)).digest('hex');
@@ -501,7 +579,10 @@ function registerTrust(cfg, file) {
   try {
     mkdirSync(cfg.trustDir, { recursive: true });
     const manifest = loadTrust(cfg) ?? { version: 1, scripts: {} };
-    manifest.scripts[relToRoot(cfg, file)] = { sha256: now, registeredAt: new Date().toISOString() };
+    // A0-2：写清单时必须写出 root，否则下次只能按旧规则推导（搬家即失效）。
+    const base = trustBase(cfg, manifest);
+    manifest.root = base;
+    manifest.scripts[relTo(base, file)] = { sha256: now, registeredAt: new Date().toISOString() };
     writeFileSync(trustFilePath(cfg), `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
     return true;
   } catch {
@@ -557,10 +638,12 @@ async function askTrustApproval(cfg, file, opts = {}) {
 
 /** 返回 { ok, rel, now, want, why }。ok=false 时调用方必须拒绝执行。 */
 function trustVerdict(cfg, file) {
-  const rel = relToRoot(cfg, file);
   const now = sha256Of(file);
-  if (!trustDirIsSafe(cfg)) return { ok: false, rel, now, want: null, why: '信任清单目录被配到了工作区【之内】（它必须在工作区之外，否则这层形同虚设）' };
+  if (!trustDirIsSafe(cfg)) return { ok: false, rel: relToRoot(cfg, file), now, want: null, why: '信任清单目录被配到了工作区【之内】（它必须在工作区之外，否则这层形同虚设）' };
   const manifest = loadTrust(cfg);
+  // A0-2：清单写了 root 就以它为基准，否则回落到工作区根（旧规则，首次使用时会 WARN）。
+  const base = trustBase(cfg, manifest);
+  const rel = relTo(base, file);
   const rec = manifest?.scripts?.[rel];
   if (!now) return { ok: false, rel, now, want: rec?.sha256 ?? null, why: '文件读不到' };
   if (!manifest) return { ok: false, rel, now, want: null, why: '清单不存在（这些脚本还没登记过）' };
@@ -595,12 +678,16 @@ async function opTrust(cfg, args = {}) {
   const names = action === 'init' ? trustedScripts(cfg) : action === 'list' ? [] : [String(args.name ?? '')].filter(Boolean);
   if (names.length > 0) {
     const manifest = loadTrust(cfg) ?? { version: 1, scripts: {} };
+    // A0-2：清单必须写出 root 字段；键按同一基准计算，避免"写一套、读另一套"。
+    const base = trustBase(cfg, manifest);
+    manifest.root = base;
     mkdirSync(cfg.trustDir, { recursive: true });
     const lines = [];
     for (const rel of names) {
-      const now = sha256Of(path.join(cfg.root, rel));
+      const abs = path.join(cfg.root, rel);
+      const now = sha256Of(abs);
       if (!now) { lines.push(`✗ ${rel}  读不到`); continue; }
-      manifest.scripts[rel] = { sha256: now, registeredAt: new Date().toISOString() };
+      manifest.scripts[relTo(base, abs)] = { sha256: now, registeredAt: new Date().toISOString() };
       try { syncToRuntime(cfg, path.join(cfg.root, rel)); } catch { /* 同步失败不影响登记 */ }
       lines.push(`✓ ${rel}  →  ${now.slice(0, 16)}…（已同步进运行本）`);
     }
@@ -1527,9 +1614,14 @@ async function opStatus(cfg, args = {}, ctx = {}) {
   parts.push(`root      : ${cfg.root}  ${existsSync(cfg.root) ? '存在' : '缺失'}`);
   parts.push(`repo      : ${cfg.repo}  ${existsSync(cfg.repo) ? '存在' : '缺失'}`);
   parts.push(`tempRoot  : ${cfg.tempRoot}`);
+  if (Array.isArray(cfg.pathWarnings) && cfg.pathWarnings.length > 0) {
+    parts.push('');
+    parts.push('== 路径警告（A0） ==');
+    for (const w of cfg.pathWarnings) parts.push(`  ! ${w}`);
+  }
   parts.push(`backup    : ${artifactInfo(path.join(cfg.root, '_firmware_backup', 'fw_full_153154.uf2'))}`);
   parts.push(`agents    : ${existsSync(path.join(cfg.root, '_agents')) ? readdirSync(path.join(cfg.root, '_agents')).join(', ') : '(无)'}`);
-  json.paths = { root: cfg.root, repo: cfg.repo, tempRoot: cfg.tempRoot };
+  json.paths = { root: cfg.root, repo: cfg.repo, tempRoot: cfg.tempRoot, warnings: cfg.pathWarnings ?? [] };
 
   const home = process.env.USERPROFILE || '';
   const tools = {
@@ -2875,6 +2967,22 @@ export async function apply(ctx, rawConfig) {
     ctx.logger.info(`dsh-picophone: 已挂载 ${definitions.length} 个工具 + 1 个命令（root=${cfg.root}）`);
   }
 }
+
+/**
+ * A0 自测入口（只读/纯函数，不注册工具、不碰硬件）。
+ * 供 _agents\a0path-plugins\_a0_selftest.mjs 直接 import 验证四级语义与信任清单 root。
+ */
+export const _test = {
+  resolveConfig,
+  isDirectory,
+  resolveExplicitPath,
+  trustBase,
+  trustVerdict,
+  loadTrust,
+  trustFilePath,
+  trustDirIsSafe,
+  relTo,
+};
 
 
 
