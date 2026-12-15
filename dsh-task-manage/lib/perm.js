@@ -19,6 +19,9 @@ export const TOOL_ACTIONS = {
   task_round: ['state', 'next', 'ahead', 'back'],
   task_board: ['create', 'list', 'find', 'delete'],
   task_repo: ['list', 'checkpoint', 'rewind', 'log'],
+  // 2026-12-15 接线（用户拍板）：rounds.js → 新工具 task_rounds；workspace.js → task_workspace
+  task_rounds: ['new', 'find', 'delete', 'state', 'ahead', 'back', 'rollback'],
+  task_workspace: ['init', 'clean', 'find', 'delete', 'push'],
 };
 
 /** 组默认放行身份（动作级覆盖见 ACTION_POLICY） */
@@ -28,6 +31,8 @@ const GROUP_POLICY = {
   task_round: ['member'],          // 逐动作覆盖
   task_board: ['member'],          // 逐动作覆盖
   task_repo: ['pm'],               // 仅 PM
+  task_rounds: ['member'],         // 逐动作覆盖（ahead/back 由 rounds.js 另行分域）
+  task_workspace: ['pm'],          // 手稿 P02：★ = PM only
 };
 
 /** 动作级覆盖；没写的动作沿用组默认 */
@@ -37,6 +42,16 @@ const ACTION_POLICY = {
   'task_round.ahead': { allow: ['pm'] },
   'task_round.back': { allow: ['member'] },
   'task_board.delete': { allow: ['pm'], hiddenFromWorker: true },
+  // ── rounds 新工具（手稿 P02：round★ delete 仅 PM；pio ahead/back 按域）──
+  'task_rounds.new': { allow: ['member'] },
+  'task_rounds.find': { allow: ['member'] },
+  'task_rounds.state': { allow: ['member'] },
+  'task_rounds.ahead': { allow: ['pm', 'worker', 'tester'] },
+  'task_rounds.back': { allow: ['member'] },
+  'task_rounds.rollback': { allow: ['pm'] },
+  'task_rounds.delete': { allow: ['pm'] },
+  // ── workspace（手稿 P02：init★/clean★/delete★/push★ = PM；find★☆ = PM + Tester）──
+  'task_workspace.find': { allow: ['pm', 'tester'] },
 };
 
 /** 非管理员整组看不到的工具（调用一律「action 不合法」） */

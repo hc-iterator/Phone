@@ -28,10 +28,10 @@ function taskA() {
   };
 }
 
-test('权限表覆盖五个工具的全部动作（简表 27 个 + spawn = 28）', () => {
+test('权限表覆盖全部工具的动作（简表 27 个 + spawn 1 + 接线新工具 12 = 40）', () => {
   const expected = Object.values(TOOL_ACTIONS).reduce((n, list) => n + list.length, 0);
-  assert.equal(expected, 28);
-  assert.equal(ALL_ACTIONS.length, 28, `实际 ${ALL_ACTIONS.length} 个`);
+  assert.equal(expected, 40);
+  assert.equal(ALL_ACTIONS.length, 40, `实际 ${ALL_ACTIONS.length} 个`);
   assert.equal(Object.keys(PERMISSION_TABLE).length, expected);
   for (const key of [
     'task_manage.create', 'task_worker.move', 'task_worker.state', 'task_round.ahead',

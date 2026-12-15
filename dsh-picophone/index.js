@@ -41,8 +41,9 @@ export const name = 'dsh-picophone';
 export const inject = ['tools'];
 
 // ── 插件页配置（Config schema）：镜像 DEFAULTS，键与默认值逐项一致 ────────────
-// 只放"改了就真生效"的项；root/repo/tempRoot/lockPath/git* /trustDir 这些留空即自动推导的
-// 路径项故意不暴露（在界面上填错会把整个台架指到空气）。devices 含各板序列号，也留给 patch。
+// 只放"改了就真生效"的项。repo / trustDir 现在可以显式写死（A0 路径配置化）：
+//   给了且存在 ⇒ 直接用；给了但不存在 ⇒ 拒绝并列出找过的路径；没给 ⇒ 才允许旧推导（打 WARN）。
+// 路径项仍是可选：留空 = 保持旧的相对推导，兼容老 profile。
 // 工作区插件不在 dsh 的 node_modules 里，裸包名 @deepseek-ai/schemastery 解析不到，
 // 所以按 dsh 安装位置用绝对 file:// 动态导入；解析失败就退化成"没有 schema"（插件照常运行）。
 const __schema = await (async () => {
@@ -64,6 +65,10 @@ export const Config = __schema ? __schema.object({
     .description('单次命令回给模型的输出上限（字符），超出只留尾部。'),
   extraPath: __schema.array(__schema.string()).default([])
     .description('额外注入子进程 PATH 的目录；留空 = 自动探测 ~\\.pico-sdk 下的工具链。'),
+  repo: __schema.string().default('')
+    .description('项目文件夹的绝对路径（A0）。留空 = 按 root 推导（搬家后会失效）；给了但不存在会直接报错，不会回落。'),
+  trustDir: __schema.string().default('')
+    .description('审批文件夹的绝对路径（必须在工作区之外，A0）。留空 = 工作区父目录下推导（会 WARN）；给了但不存在会直接报错。'),
   toolVersions: __schema.dict(__schema.string()).default({
     cmake: 'v3.31.5',
     ninja: 'v1.12.1',
@@ -219,11 +224,52 @@ function discoverToolDirs(cfg) {
 
 // ---------------------------------------------------------------- 基础工具
 
+/** 目录存在性（不含"同名文件"）。 */
+function isDirectory(p) {
+  try { return statSync(p).isDirectory(); } catch { return false; }
+}
+
+/**
+ * A0 显式路径解析：配置给了就必须存在，**绝不回落到推导**。
+ * 依次尝试：原样 / 相对 root 解析 / 相对 cwd 解析；全部不存在 ⇒ 抛错并列出找过的路径。
+ */
+function resolveExplicitPath(label, raw, root) {
+  const value = String(raw ?? '').trim();
+  const tried = [];
+  const push = (p) => { const abs = path.resolve(p); if (!tried.includes(abs)) tried.push(abs); };
+  if (path.isAbsolute(value)) push(value);
+  else { push(path.join(root, value)); push(value); }
+  for (const abs of tried) if (isDirectory(abs)) return abs;
+  throw new Error(
+    `${label} 配置为 "${value}"，但以下路径都不存在：\n${tried.map((p) => `  - ${p}`).join('\n')}\n`
+    + '（显式配置不会回落；请修正路径，或删掉该项改用推导路径）',
+  );
+}
+
+/** 旧推导路径的 WARN：写进 cfg.pathWarnings（供 pico_status 显示），同时打到 stderr。 */
+function warnDerivedPath(label, resolved, cfg) {
+  const text = `正在使用推导路径 ${resolved}，搬家后会失效，建议在 profile 里写死 repo/trustDir`;
+  if (!Array.isArray(cfg.pathWarnings)) cfg.pathWarnings = [];
+  cfg.pathWarnings.push(`[${label}] ${text}`);
+  try { console.warn(`[dsh-picophone] WARN ${label}: ${text}`); } catch { /* 没控制台也不影响 */ }
+  return text;
+}
+
 function resolveConfig(raw) {
   const given = raw && typeof raw === 'object' ? raw : {};
   const cfg = { ...DEFAULTS, ...given };
   cfg.root = path.resolve(String(cfg.root));
-  cfg.repo = path.resolve(String(cfg.repo ?? path.join(cfg.root, 'DeepSeekCode')));
+  cfg.pathWarnings = [];
+
+  // A0-1：repo（项目文件夹）——显式 git 配置优先，绝不回落
+  const explicitRepo = typeof given.repo === 'string' ? given.repo.trim() : '';
+  if (explicitRepo !== '') {
+    cfg.repo = resolveExplicitPath('repo', explicitRepo, cfg.root);
+  } else {
+    cfg.repo = path.resolve(path.join(cfg.root, 'DeepSeekCode'));
+    warnDerivedPath('repo', cfg.repo, cfg);
+  }
+
   cfg.tempRoot = path.resolve(String(cfg.tempRoot ?? tmpdir()));
   cfg.devices = { ...DEFAULTS.devices, ...(given.devices ?? {}) };
   cfg.allowExec = Array.isArray(cfg.allowExec) ? cfg.allowExec.map((s) => String(s).toLowerCase()) : DEFAULTS.allowExec;
@@ -233,9 +279,191 @@ function resolveConfig(raw) {
   cfg.gitSslCa = cfg.gitSslCa ?? path.join(cfg.root, 'dsh-plugins', '.certs', 'watt-ca.pem');
   cfg.gitTokenFile = cfg.gitTokenFile ?? path.join(dshHome, '.git-token');
   cfg.gitCredentialsFile = cfg.gitCredentialsFile ?? path.join(dshHome, '.git-credentials');
-  // 沙箱之外脚本的信任清单：默认放在【工作区的父目录】下（沙箱里的 Agent 写不到那里）
-  cfg.trustDir = cfg.trustDir ?? path.join(path.dirname(path.resolve(cfg.root)), '_picophone_trust');
+
+  // A0-1：trustDir（审批文件夹）——显式配置优先，绝不回落；安全判定（不能在工作区内）交给 trustDirIsSafe
+  const explicitTrust = typeof given.trustDir === 'string' ? given.trustDir.trim() : '';
+  if (explicitTrust !== '') {
+    cfg.trustDir = resolveExplicitPath('trustDir', explicitTrust, cfg.root);
+  } else {
+    cfg.trustDir = path.resolve(path.join(path.dirname(path.resolve(cfg.root)), '_picophone_trust'));
+    warnDerivedPath('trustDir', cfg.trustDir, cfg);
+  }
   return cfg;
+}
+
+// ── C-2：构建状态表（只读文件 + 前缀重叠判定；这轮不接 ToolGuard）──────────────
+// 文件由 build.cmd / build_sub.ps1 写：%DSH_HOME%\picophone-build\<repo key>.json
+// key = SHA256(小写、/ 分隔的绝对 repo 路径) 的前 16 位 hex（与脚本侧同一算法）。
+
+function buildStateDir() {
+  const home = process.env.DSH_HOME || path.join(process.env.USERPROFILE || process.env.HOME || '.', '.dsh');
+  return path.join(home, 'picophone-build');
+}
+
+/** 归一化：解析绝对路径、小写、/ 分隔、去尾部 /。 */
+function normalizeBuildPath(p) {
+  let s = path.resolve(String(p ?? '')).replace(/\\/g, '/').toLowerCase();
+  while (s.length > 1 && s.endsWith('/')) s = s.slice(0, -1);
+  return s;
+}
+
+function buildRepoKey(repo) {
+  return createHash('sha256').update(normalizeBuildPath(repo), 'utf8').digest('hex').slice(0, 16);
+}
+
+function buildStateFile(repo) {
+  return path.join(buildStateDir(), `${buildRepoKey(repo)}.json`);
+}
+
+/** §4.3 前缀重叠：相等或一方在另一方目录之下（按路径段比较：build ≠ build2）。 */
+function pathsOverlap(a, b) {
+  const x = normalizeBuildPath(a);
+  const y = normalizeBuildPath(b);
+  if (!x || !y) return false;
+  return x === y || x.startsWith(`${y}/`) || y.startsWith(`${x}/`);
+}
+
+/** 原子写（tmp → rename）。 */
+function writeBuildState(entry) {
+  const dir = buildStateDir();
+  mkdirSync(dir, { recursive: true });
+  const file = buildStateFile(entry.repo);
+  const tmp = `${file}.tmp-${process.pid}`;
+  writeFileSync(tmp, JSON.stringify(entry, null, 2), 'utf8');
+  renameSync(tmp, file);
+  return file;
+}
+
+function removeBuildState(repo) {
+  try { unlinkSync(buildStateFile(repo)); return true; } catch { return false; }
+}
+
+/** 读全部状态文件；坏文件跳过（不能把 pico_status 弄崩）。 */
+function listBuildStates() {
+  const dir = buildStateDir();
+  const out = [];
+  let names = [];
+  try { names = readdirSync(dir).filter((n) => n.endsWith('.json')); } catch { return out; }
+  for (const name of names) {
+    try {
+      const j = JSON.parse(readFileSync(path.join(dir, name), 'utf8'));
+      if (j && typeof j === 'object') out.push({ ...j, file: path.join(dir, name) });
+    } catch { /* ignore */ }
+  }
+  return out;
+}
+
+/**
+ * 冲突判定（§4.2 / §4.3）：
+ *   · buildDir 之间重叠 ⇒ 冲突（build 目录独占）；
+ *   · 任一方是 configure 且二者 repo 重叠 ⇒ 冲突（configure 独占整个项目文件夹）；
+ *   · 源码钉住（pinned）相同不算冲突——源码是共享只读的。
+ * 返回 { conflict, reason?, owner? }。
+ */
+function findBuildConflict(states, candidate) {
+  for (const other of states || []) {
+    if (!other) continue;
+    if (candidate.file && other.file && candidate.file === other.file) continue; // 自己
+    if (pathsOverlap(candidate.buildDir, other.buildDir)) {
+      return { conflict: true, reason: 'buildDir 重叠（目录独占）', owner: other };
+    }
+    const configure = candidate.phase === 'configure' || other.phase === 'configure';
+    if (configure && pathsOverlap(candidate.repo, other.repo)) {
+      return { conflict: true, reason: 'configure 独占项目文件夹', owner: other };
+    }
+  }
+  return { conflict: false };
+}
+
+// ── C-3：ToolGuard（§7）—— 构建期间禁止改 buildDir / 待编源码 ────────────────
+// 规则：递归扫工具参数里所有字符串，凡"像路径"（含 / \ 或盘符）的参与判定；
+// 归一化（小写、\→/、合并 //、去尾 /）；相对路径按调用会话 cwd 解析；
+// 命中：p === locked || p.startsWith(locked + '/')（纯字符串前缀，不用正则）。
+
+/** 看起来像路径的字符串（含分隔符或盘符）。 */
+function looksLikePathString(s) {
+  const t = String(s ?? '');
+  if (!t) return false;
+  return t.includes('/') || t.includes('\\') || /^[A-Za-z]:/.test(t);
+}
+
+/** 递归收集参数里的路径样式字符串。 */
+function collectStringPaths(value, out = []) {
+  if (typeof value === 'string') {
+    if (looksLikePathString(value)) out.push(value);
+    return out;
+  }
+  if (Array.isArray(value)) {
+    for (const v of value) collectStringPaths(v, out);
+    return out;
+  }
+  if (value && typeof value === 'object') {
+    for (const k of Object.keys(value)) collectStringPaths(value[k], out);
+  }
+  return out;
+}
+
+/** 守卫用归一化：小写、\→/、合并 //、去尾部 /。 */
+function guardNormalizePath(p) {
+  let s = String(p ?? '').replace(/\\/g, '/').toLowerCase();
+  s = s.replace(/\/+/g, '/');
+  while (s.length > 1 && s.endsWith('/')) s = s.slice(0, -1);
+  return s;
+}
+
+/** 调用会话的 cwd：优先 agent.session.header.cwd，取不到退回插件 root。 */
+function sessionCwdOf(execution, cfg) {
+  try {
+    const a = execution && execution.agent;
+    const cwd = a && ((a.session && a.session.header && a.session.header.cwd)
+      || (a.ctx && a.ctx.session && a.ctx.session.header && a.ctx.session.header.cwd));
+    if (cwd) return String(cwd);
+  } catch { /* ignore */ }
+  return cfg && cfg.root ? cfg.root : process.cwd();
+}
+
+/** 解析成归一化绝对路径；盘符/根开头按绝对，否则按 cwd 解析。 */
+function resolveGuardPath(raw, cwd) {
+  const s = String(raw ?? '');
+  if (/^[A-Za-z]:[\\/]/.test(s) || s.startsWith('/') || s.startsWith('\\')) return guardNormalizePath(s);
+  return guardNormalizePath(path.resolve(cwd, s));
+}
+
+/** 一条构建状态锁住的路径：buildDir + pinned；configure 阶段连整个 repo 目录也算锁定。 */
+function lockedPathsOf(state) {
+  const out = [];
+  if (!state) return out;
+  if (state.buildDir) out.push(guardNormalizePath(state.buildDir));
+  if (Array.isArray(state.pinned)) for (const p of state.pinned) if (p) out.push(guardNormalizePath(p));
+  if (state.phase === 'configure' && state.repo) out.push(guardNormalizePath(state.repo));
+  return out;
+}
+
+/**
+ * ToolGuard 主体：返回拒绝理由字符串，或 undefined（放行）。
+ * 读状态文件失败不抛（守卫失败只记日志，不把工具全拦死）。
+ */
+function buildWriteGuard(cfg, execution) {
+  try {
+    const states = listBuildStates();
+    if (states.length === 0) return undefined;
+    const paths = collectStringPaths(execution && execution.arguments);
+    if (paths.length === 0) return undefined;
+    const cwd = sessionCwdOf(execution, cfg);
+    for (const raw of paths) {
+      const p = resolveGuardPath(raw, cwd);
+      for (const st of states) {
+        for (const locked of lockedPathsOf(st)) {
+          if (p === locked || p.startsWith(`${locked}/`)) {
+            return `构建占用：${locked} 正在 ${st.phase || '?'}（会话 ${st.sessionId || '?'}），拒绝写入 ${p}`;
+          }
+        }
+      }
+    }
+  } catch (err) {
+    if (cfg && cfg.logger && typeof cfg.logger.warn === 'function') cfg.logger.warn(`dsh-picophone: build guard THREW ${err && err.message}`);
+  }
+  return undefined;
 }
 
 const ANSI_RE = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
@@ -477,6 +705,31 @@ function relToRoot(cfg, file) {
   return path.relative(cfg.root, file).split(path.sep).join('/');
 }
 
+/** 相对某个基准目录的 / 分隔键（A0-2：基准可能来自清单的 root 字段）。 */
+function relTo(base, file) {
+  return path.relative(base, file).split(path.sep).join('/');
+}
+
+const trustRootWarned = new Set();
+
+/**
+ * A0-2：信任清单的基准目录。
+ *   · 清单顶层写了 "root": "<绝对路径>" ⇒ 用它解析相对键；
+ *   · 没写 ⇒ 按旧规则（工作区根）解析，并 WARN（每个清单文件只警告一次）。
+ */
+function trustBase(cfg, manifest) {
+  const raw = manifest && typeof manifest.root === 'string' ? manifest.root.trim() : '';
+  if (raw) return path.resolve(raw);
+  if (manifest) {
+    const key = path.resolve(trustFilePath(cfg));
+    if (!trustRootWarned.has(key)) {
+      trustRootWarned.add(key);
+      warnDerivedPath('trusted-scripts.root', cfg.root, cfg);
+    }
+  }
+  return cfg.root;
+}
+
 function sha256Of(file) {
   try {
     return createHash('sha256').update(readFileSync(file)).digest('hex');
@@ -501,7 +754,10 @@ function registerTrust(cfg, file) {
   try {
     mkdirSync(cfg.trustDir, { recursive: true });
     const manifest = loadTrust(cfg) ?? { version: 1, scripts: {} };
-    manifest.scripts[relToRoot(cfg, file)] = { sha256: now, registeredAt: new Date().toISOString() };
+    // A0-2：写清单时必须写出 root，否则下次只能按旧规则推导（搬家即失效）。
+    const base = trustBase(cfg, manifest);
+    manifest.root = base;
+    manifest.scripts[relTo(base, file)] = { sha256: now, registeredAt: new Date().toISOString() };
     writeFileSync(trustFilePath(cfg), `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
     return true;
   } catch {
@@ -557,10 +813,12 @@ async function askTrustApproval(cfg, file, opts = {}) {
 
 /** 返回 { ok, rel, now, want, why }。ok=false 时调用方必须拒绝执行。 */
 function trustVerdict(cfg, file) {
-  const rel = relToRoot(cfg, file);
   const now = sha256Of(file);
-  if (!trustDirIsSafe(cfg)) return { ok: false, rel, now, want: null, why: '信任清单目录被配到了工作区【之内】（它必须在工作区之外，否则这层形同虚设）' };
+  if (!trustDirIsSafe(cfg)) return { ok: false, rel: relToRoot(cfg, file), now, want: null, why: '信任清单目录被配到了工作区【之内】（它必须在工作区之外，否则这层形同虚设）' };
   const manifest = loadTrust(cfg);
+  // A0-2：清单写了 root 就以它为基准，否则回落到工作区根（旧规则，首次使用时会 WARN）。
+  const base = trustBase(cfg, manifest);
+  const rel = relTo(base, file);
   const rec = manifest?.scripts?.[rel];
   if (!now) return { ok: false, rel, now, want: rec?.sha256 ?? null, why: '文件读不到' };
   if (!manifest) return { ok: false, rel, now, want: null, why: '清单不存在（这些脚本还没登记过）' };
@@ -595,12 +853,16 @@ async function opTrust(cfg, args = {}) {
   const names = action === 'init' ? trustedScripts(cfg) : action === 'list' ? [] : [String(args.name ?? '')].filter(Boolean);
   if (names.length > 0) {
     const manifest = loadTrust(cfg) ?? { version: 1, scripts: {} };
+    // A0-2：清单必须写出 root 字段；键按同一基准计算，避免"写一套、读另一套"。
+    const base = trustBase(cfg, manifest);
+    manifest.root = base;
     mkdirSync(cfg.trustDir, { recursive: true });
     const lines = [];
     for (const rel of names) {
-      const now = sha256Of(path.join(cfg.root, rel));
+      const abs = path.join(cfg.root, rel);
+      const now = sha256Of(abs);
       if (!now) { lines.push(`✗ ${rel}  读不到`); continue; }
-      manifest.scripts[rel] = { sha256: now, registeredAt: new Date().toISOString() };
+      manifest.scripts[relTo(base, abs)] = { sha256: now, registeredAt: new Date().toISOString() };
       try { syncToRuntime(cfg, path.join(cfg.root, rel)); } catch { /* 同步失败不影响登记 */ }
       lines.push(`✓ ${rel}  →  ${now.slice(0, 16)}…（已同步进运行本）`);
     }
@@ -1118,6 +1380,65 @@ function firmwareFingerprint(file) {
   };
 }
 
+/**
+ * 烧写断言（B-1）：把 uf2 交给烧写器之前，在这里拦一次。
+ * 规则与 `_agents\b-flash\tools\flash-assert.ps1` 一一对应（同一套断言，两处可各自独立运行）：
+ *   非空 / 512 整块 / 三魔数 / payloadSize≤476 / 地址落在 XIP 窗口 / 块间不重叠。
+ * 返回 { ok, code, sha256, blocks, problems[] }：
+ *   code 0=通过 3=结构不合规 4=读不到
+ * 非 .uf2 直接放行（code 0, skipped=true）——.elf/.bin 交给原有流程，不在本断言范围内。
+ */
+function assertFirmwareImage(file) {
+  const abs = path.resolve(file);
+  const out = { ok: true, code: 0, file: abs, sha256: '', bytes: 0, blocks: 0, problems: [], skipped: false };
+  if (!existsSync(abs)) { out.ok = false; out.code = 4; out.problems.push(`固件不存在: ${abs}`); return out; }
+  if (path.extname(abs).toLowerCase() !== '.uf2') { out.skipped = true; return out; }
+
+  let buf;
+  try { buf = readFileSync(abs); } catch (e) { out.ok = false; out.code = 4; out.problems.push(`读不到固件: ${String(e && e.message || e)}`); return out; }
+  out.bytes = buf.length;
+  out.sha256 = createHash('sha256').update(buf).digest('hex');
+
+  const BLOCK = 512;
+  const M0 = 0x0A324655, M1 = 0x9E5D5157, ME = 0x0AB16F30;
+  if (buf.length === 0) { out.ok = false; out.code = 3; out.problems.push('文件为空'); return out; }
+  if (buf.length % BLOCK !== 0) {
+    out.ok = false; out.code = 3;
+    out.problems.push(`长度不是 ${BLOCK} 的整数倍（${buf.length} 字节，余 ${buf.length % BLOCK}）`);
+    return out;
+  }
+
+  const ranges = [];
+  for (let o = 0, b = 0; o + BLOCK <= buf.length; o += BLOCK, b += 1) {
+    const m0 = buf.readUInt32LE(o), m1 = buf.readUInt32LE(o + 4), mE = buf.readUInt32LE(o + 508);
+    if (m0 !== M0 || m1 !== M1 || mE !== ME) {
+      out.ok = false; out.code = 3;
+      out.problems.push(`第 ${b} 块魔数不对（${m0.toString(16)}/${m1.toString(16)}/${mE.toString(16)}）`);
+      break;
+    }
+    const addr = buf.readUInt32LE(o + 12), size = buf.readUInt32LE(o + 16);
+    if (size > BLOCK - 32) {
+      out.ok = false; out.code = 3;
+      out.problems.push(`第 ${b} 块 payloadSize=${size} 超过 ${BLOCK - 32}`);
+    }
+    if (addr < 0x10000000 || addr + size > 0x11000000) {
+      out.ok = false; out.code = 3;
+      out.problems.push(`第 ${b} 块地址 0x${addr.toString(16).toUpperCase()}+${size} 超出 XIP 窗口 0x10000000..0x11000000`);
+    }
+    ranges.push({ b, addr, size });
+    out.blocks += 1;
+  }
+  ranges.sort((x, y) => x.addr - y.addr);
+  for (let i = 1; i < ranges.length; i += 1) {
+    const prevEnd = ranges[i - 1].addr + ranges[i - 1].size;
+    if (ranges[i].addr < prevEnd) {
+      out.ok = false; out.code = 3;
+      out.problems.push(`地址重叠：块 ${ranges[i].b}（0x${ranges[i].addr.toString(16).toUpperCase()}）与上一块结束 0x${prevEnd.toString(16).toUpperCase()} 相交`);
+    }
+  }
+  if (out.problems.length > 0) out.ok = false;
+  return out;
+}
 function repoStamp(cfg) {
   const run = (args) => {
     try {
@@ -1171,8 +1492,54 @@ function ledgerLine(entry) {
   return `  ${entry.timeText ?? '?'}  ${entry.board ?? '?'}  ${entry.method ?? '?'}  ${entry.ok ? 'OK' : 'FAIL'}  ${fw.name ?? '?'} (${fw.bytes ?? '?'} B, sha ${fw.sha256_16 ?? '?'})  ← ${entry.session ?? '?'}`;
 }
 
+// ── 第 5 步：构建前后指纹（tainted 兜底，§8）────────────────────────────────
+// 发现构建根下所有 .git（目录或 gitfile）：不进 .git 内部、跳过 node_modules；
+// **不跳过 build 目录**（§9 实测有仓库住在 build 里）。
+function discoverGitRepos(root) {
+  const found = [];
+  const walk = (dir) => {
+    let entries;
+    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const ent of entries) {
+      if (ent.name === 'node_modules') continue;
+      if (ent.name === '.git') { found.push(dir); continue; } // 目录或 gitfile 都算；不进去
+      if (ent.isDirectory()) walk(path.join(dir, ent.name));
+    }
+  };
+  walk(root);
+  return found;
+}
+
+function gitText(cfg, dir, args) {
+  // 测试缝：受限环境（DSH 沙箱禁管道）可用 cfg.gitExec 注入执行器；生产路径仍是 execFileSync。
+  if (cfg && typeof cfg.gitExec === 'function') {
+    try { return cfg.gitExec(dir, args); } catch { return null; }
+  }
+  try {
+    return execFileSync('git', [...gitArgsFor(cfg, dir), ...args], { encoding: 'utf8', windowsHide: true, timeout: 30000 });
+  } catch {
+    return null;
+  }
+}
+
+/** 构建根指纹：每个仓取 HEAD + status --porcelain -uall 的哈希，再整体哈希。 */
+function fingerprintBuildTree(cfg, root = cfg.repo) {
+  const repos = discoverGitRepos(root).sort();
+  const items = repos.map((dir) => {
+    const head = gitText(cfg, dir, ['rev-parse', 'HEAD']);
+    const status = gitText(cfg, dir, ['status', '--porcelain', '-uall']);
+    return {
+      dir,
+      head: head === null ? null : head.trim(),
+      statusHash: status === null ? null : createHash('sha256').update(status).digest('hex'),
+    };
+  });
+  const hash = createHash('sha256').update(JSON.stringify(items)).digest('hex');
+  return { hash, repos: items };
+}
+
 // 把构建来源写进产物目录，让"板上跑的是哪份"有据可查
-function writeBuildInfo(cfg, dir, target, ctx) {
+function writeBuildInfo(cfg, dir, target, ctx, fingerprintInfo = null) {
   const info = {
     target,
     builtAt: new Date().toISOString(),
@@ -1182,6 +1549,13 @@ function writeBuildInfo(cfg, dir, target, ctx) {
     session: currentSessionId(ctx),
     profile: cfg.profileName || '',
   };
+  if (fingerprintInfo) {
+    info.tainted = fingerprintInfo.tainted === true;
+    info.fingerprint = {
+      before: fingerprintInfo.before ? { hash: fingerprintInfo.before.hash, repos: fingerprintInfo.before.repos } : null,
+      after: fingerprintInfo.after ? { hash: fingerprintInfo.after.hash, repos: fingerprintInfo.after.repos } : null,
+    };
+  }
   try {
     mkdirSync(dir, { recursive: true });
     writeFileSync(path.join(dir, 'build_info.txt'), `${JSON.stringify(info, null, 2)}\n`, 'utf8');
@@ -1193,7 +1567,7 @@ function writeBuildInfo(cfg, dir, target, ctx) {
 
 function buildInfoText(info) {
   const src = info?.source ?? {};
-  return `${src.branch ?? '?'}@${src.head ?? '?'}${src.dirty ? '(脏)' : '(干净)'} · ${src.subject ?? ''} · 构建于 ${info?.builtAt ?? '?'}`;
+  return `${src.branch ?? '?'}@${src.head ?? '?'}${src.dirty ? '(脏)' : '(干净)'} · ${src.subject ?? ''} · 构建于 ${info?.builtAt ?? '?'}${info?.tainted ? ' · TAINTED' : ''}`;
 }
 
 // ---------------------------------------------------------------- BOOTSEL 盘身份（#6）
@@ -1527,9 +1901,24 @@ async function opStatus(cfg, args = {}, ctx = {}) {
   parts.push(`root      : ${cfg.root}  ${existsSync(cfg.root) ? '存在' : '缺失'}`);
   parts.push(`repo      : ${cfg.repo}  ${existsSync(cfg.repo) ? '存在' : '缺失'}`);
   parts.push(`tempRoot  : ${cfg.tempRoot}`);
+  if (Array.isArray(cfg.pathWarnings) && cfg.pathWarnings.length > 0) {
+    parts.push('');
+    parts.push('== 路径警告（A0） ==');
+    for (const w of cfg.pathWarnings) parts.push(`  ! ${w}`);
+  }
   parts.push(`backup    : ${artifactInfo(path.join(cfg.root, '_firmware_backup', 'fw_full_153154.uf2'))}`);
   parts.push(`agents    : ${existsSync(path.join(cfg.root, '_agents')) ? readdirSync(path.join(cfg.root, '_agents')).join(', ') : '(无)'}`);
-  json.paths = { root: cfg.root, repo: cfg.repo, tempRoot: cfg.tempRoot };
+  json.paths = { root: cfg.root, repo: cfg.repo, tempRoot: cfg.tempRoot, warnings: cfg.pathWarnings ?? [] };
+
+  // C-2：构建状态表（build.cmd / build_sub.ps1 写的阶段状态文件）
+  const builds = listBuildStates();
+  json.builds = builds;
+  parts.push('');
+  parts.push('== 构建状态（C-2） ==');
+  if (builds.length === 0) parts.push('  （无构建状态文件）');
+  for (const b of builds) {
+    parts.push(`  ${String(b.phase || '?').padEnd(9)} ${b.buildDir || '?'}  会话=${b.sessionId || '?'}  pid=${b.pid ?? '?'}  startedAt=${b.startedAt ?? '?'}  pinned=${Array.isArray(b.pinned) ? b.pinned.length : 0}`);
+  }
 
   const home = process.env.USERPROFILE || '';
   const tools = {
@@ -1649,7 +2038,10 @@ async function opBuild(cfg, args = {}, ctx = {}) {
     // ⚠️ 构建【不进沙箱】：实测沙箱下 cmake configure 会 AF 崩（CMAKE_EXIT=-1073741819 = 0xC0000005），
     //    外层 BUILD_EXIT 还被 ninja 的 "no work to do" 洗成 0 ⇒ 假成功（项目自己的老坑）。
     //    增量时又可能侥幸通过 ⇒ 表现为"有时崩有时过"，比稳定失败更坏。证据：台架接口沙箱化说明.md §三.9 与外部复核。
+    const fpBefore = fingerprintBuildTree(cfg, cwd);
     const res = await runProjectScript(cfg, script, [], { cwd, timeoutMs });
+    const fpAfter = fingerprintBuildTree(cfg, cwd);
+    const tainted = JSON.stringify(fpBefore) !== JSON.stringify(fpAfter);
     const logPath = path.join(cwd, 'debug_logs', 'build_log.txt');
     let fullLog = '';
     try {
@@ -1657,7 +2049,7 @@ async function opBuild(cfg, args = {}, ctx = {}) {
     } catch {
       fullLog = '';
     }
-    const info = res.ok ? writeBuildInfo(cfg, path.join(cwd, 'build'), 'root', ctx) : null;
+    const info = res.ok ? writeBuildInfo(cfg, path.join(cwd, 'build'), 'root', ctx, { tainted, before: fpBefore, after: fpAfter }) : null;
     const errors = res.ok ? [] : firstErrors(`${fullLog}\n${res.stdout}\n${res.stderr}`);
     const extra = {
       日志尾部: `\n${tailFile(logPath, 40, cfg)}`,
@@ -1669,6 +2061,7 @@ async function opBuild(cfg, args = {}, ctx = {}) {
       delete extra.产物;
     }
     if (info) extra['构建来源（已落 build/build_info.txt）'] = buildInfoText(info);
+    if (info && info.tainted) extra['tainted'] = '构建前后源码指纹不一致 ⇒ 产物标 tainted（烧写默认拒绝，force 才放行）';
     if (errors.length > 0) extra['首批错误'] = `\n  ${errors.join('\n  ')}`;
     return { ok: res.ok, exitCode: res.exitCode, text: describeRun('build.cmd (根工程)', res, cfg, extra), json: { target: 'root', ok: res.ok, errors, buildInfo: info } };
   }
@@ -1681,13 +2074,17 @@ async function opBuild(cfg, args = {}, ctx = {}) {
   }
   const script = path.join(cwd, 'tools', 'build_sub.ps1');
   // ⚠️ 同上：子工程构建也不进沙箱（它内部要走 cmake configure + 捕获原生输出）。
+  const fpBefore = fingerprintBuildTree(cfg, cwd);
   const res = await runProjectScript(cfg, script, scriptArgs, { cwd, timeoutMs });
+  const fpAfter = fingerprintBuildTree(cfg, cwd);
+  const tainted = JSON.stringify(fpBefore) !== JSON.stringify(fpAfter);
   const outDir = path.join(cwd, target, buildSub);
-  const info = res.ok ? writeBuildInfo(cfg, outDir, target, ctx) : null;
+  const info = res.ok ? writeBuildInfo(cfg, outDir, target, ctx, { tainted, before: fpBefore, after: fpAfter }) : null;
   const errors = res.ok ? [] : firstErrors(`${res.stdout}\n${res.stderr}`);
   const extra = { 产物: `\n${listUf2(outDir)}` };
   if (res.spawnError) delete extra.产物; // 同上：没跑起来就别摆旧产物
   if (info) extra['构建来源（已落 build_info.txt）'] = buildInfoText(info);
+  if (info && info.tainted) extra['tainted'] = '构建前后源码指纹不一致 ⇒ 产物标 tainted（烧写默认拒绝，force 才放行）';
   if (errors.length > 0) extra['首批错误'] = `\n  ${errors.join('\n  ')}`;
   return { ok: res.ok, exitCode: res.exitCode, text: describeRun(`build_sub.ps1 ${target} (${buildSub})`, res, cfg, extra), json: { target, buildSub, ok: res.ok, errors, buildInfo: info } };
 }
@@ -1748,6 +2145,40 @@ async function opFlash(cfg, args = {}, ctx = {}) {
     return { ok: false, exitCode: null, text: `method=${method} 需要 firmware。` };
   }
 
+  // ── 第 5 步：tainted 兜底（§8）——默认拒绝；force 才放行并记账 ───────────────
+  let taintedInfo = null;
+  if (firmware) {
+    try {
+      const rawInfo = readFileSync(path.join(path.dirname(firmware), 'build_info.txt'), 'utf8');
+      const parsedInfo = JSON.parse(rawInfo);
+      if (parsedInfo && parsedInfo.tainted === true) taintedInfo = parsedInfo;
+    } catch { /* 没有 build_info.txt 或读不出来 ⇒ 不按 tainted 处理 */ }
+  }
+  if (taintedInfo && !force) {
+    return {
+      ok: false,
+      exitCode: null,
+      text: `固件被标记为 tainted：构建前后源码指纹不一致（${path.basename(firmware)} 旁的 build_info.txt）。\n`
+        + '默认拒绝烧写；确认要用带 force（force:true / --force）调用才放行，并记入烧写账本。',
+      json: { tainted: true, buildInfo: taintedInfo },
+    };
+  }
+
+  // ── 烧写断言（B-1）：动作即将执行处拦截 ────────────────────────────────────
+  // 位置刻意放在拿锁之前：断言不过就不该占用台架锁，也不必让板子进 BOOTSEL。
+  // 拒绝理由必须带**块号与退出码**，否则现场只能靠猜是"文件坏了"还是"拿错了"。
+  const imageGuard = firmware ? assertFirmwareImage(firmware) : null;
+  if (imageGuard && !imageGuard.ok) {
+    return {
+      ok: false,
+      exitCode: imageGuard.code,
+      guard: { code: imageGuard.code, sha256: imageGuard.sha256, blocks: imageGuard.blocks, problems: imageGuard.problems },
+      text:
+        `烧写前断言未通过，已拒绝（exit=${imageGuard.code}；文件 ${path.basename(firmware)}，${imageGuard.bytes} 字节 / ${imageGuard.blocks} 块）\n` +
+        imageGuard.problems.map((p) => `  - ${p}`).join('\n') +
+        `\n（断言规则见 _agents\\b-flash\\tools\\flash-assert.ps1，两者同一套判定）`,
+    };
+  }
   const lock = acquireRigLock(cfg, `flash ${board || 'dut'} (${method})`, ctx);
   if (!lock.ok) return { ok: false, exitCode: null, text: lock.text };
 
@@ -1796,6 +2227,8 @@ async function opFlash(cfg, args = {}, ctx = {}) {
     profile: cfg.profileName || '',
     pid: process.pid,
     attempts,
+    tainted: Boolean(taintedInfo),
+    taintedBypass: Boolean(taintedInfo && force),
   };
   const logged = appendFlashLedger(cfg, entry);
 
@@ -1806,6 +2239,7 @@ async function opFlash(cfg, args = {}, ctx = {}) {
     账本: logged ? `已追加 ${ledgerFilePath(cfg)}` : '(账本写入失败)',
     盘身份: `\n${volume.text}`,
   };
+  if (taintedInfo && force) extra['tainted'] = '已带 force 放行（已记入烧写账本）';
   if (!ok && method === 'auto') {
     extra['下一步'] = 'backdoor 与 picotool 都没成 ⇒ 需要人按 BOOTSEL（本台架没引出 RUN 脚，按钮是唯一救援）';
   }
@@ -2840,6 +3274,19 @@ export async function apply(ctx, rawConfig) {
     ctx.effect(() => ctx.tools.register(definition), `dsh-picophone: ${definition.name}`);
   }
 
+  // ---- C-3：ToolGuard（§7）—— 构建期间禁止改 buildDir / 待编源码 ------------
+  if (ctx.tools && typeof ctx.tools.guard === 'function') {
+    try {
+      ctx.effect(() => {
+        const dispose = ctx.tools.guard((execution) => buildWriteGuard(cfg, execution));
+        return typeof dispose === 'function' ? dispose : () => {};
+      }, 'dsh-picophone: build guard');
+      if (ctx.logger && typeof ctx.logger.info === 'function') ctx.logger.info('dsh-picophone: build guard 已挂载 (tools.guard)');
+    } catch (err) {
+      if (ctx.logger && typeof ctx.logger.warn === 'function') ctx.logger.warn(`dsh-picophone: 注册 build guard 失败: ${err && err.message}`);
+    }
+  }
+
   // ---- 系统提示注入（让"新来的 AI"一睁眼就知道这套接口该怎么用）-------------
   // 用 ctx.inject（**不是**直接 ctx.systemPrompt.section()）：
   //   systemPrompt 服务没挂载时**静默不生效** ⇒ 绝不会因为注入失败而把整个插件带崩 ✗
@@ -2875,6 +3322,45 @@ export async function apply(ctx, rawConfig) {
     ctx.logger.info(`dsh-picophone: 已挂载 ${definitions.length} 个工具 + 1 个命令（root=${cfg.root}）`);
   }
 }
+
+/**
+ * A0 自测入口（只读/纯函数，不注册工具、不碰硬件）。
+ * 供 _agents\a0path-plugins\_a0_selftest.mjs 直接 import 验证四级语义与信任清单 root。
+ */
+export const _test = {
+  resolveConfig,
+  isDirectory,
+  resolveExplicitPath,
+  trustBase,
+  trustVerdict,
+  loadTrust,
+  trustFilePath,
+  trustDirIsSafe,
+  relTo,
+  // C-2 构建状态表
+  buildStateDir,
+  buildRepoKey,
+  buildStateFile,
+  normalizeBuildPath,
+  pathsOverlap,
+  writeBuildState,
+  removeBuildState,
+  listBuildStates,
+  findBuildConflict,
+  // C-3 守卫
+  looksLikePathString,
+  collectStringPaths,
+  guardNormalizePath,
+  resolveGuardPath,
+  lockedPathsOf,
+  buildWriteGuard,
+  // 第 5 步：指纹 / tainted
+  discoverGitRepos,
+  fingerprintBuildTree,
+  writeBuildInfo,
+  opFlash,
+  opBuild,
+};
 
 
 
