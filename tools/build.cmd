@@ -1,5 +1,5 @@
 @echo off
-REM ⚠️ 这是【不运行的副本】：pico_* 工具执行的是 C:\Users\Chen\Desktop\Pico\_picophone_trust\runtime\ 下的同名文件（由 pico_amend/审批同步）。
+REM WARNING: this is the NON-RUNNING copy. pico_* tools execute the file with the same name under C:\Users\Chen\Desktop\Pico\_picophone_trust\runtime\ (synced via pico_amend / approval).
 
 REM ============================================================================
 REM  tools\build.cmd - configure + build the PicoPhone firmware
@@ -16,7 +16,40 @@ REM
 REM  Read debug_logs\build_log.txt to see the result. Last line is BUILD_EXIT=<code>.
 REM ============================================================================
 
+REM  A0-3: explicit repo root via -Repo <path>. Given but missing => error exit.
+REM  Without it we fall back to "%~dp0.." (the runtime copy's parent = trust dir) and warn.
+set "REPO="
+:parse_args
+if "%~1"=="" goto args_done
+if /i "%~1"=="-Repo" goto take_repo
+shift
+goto parse_args
+:take_repo
+if "%~2"=="" goto repo_no_value
+set "REPO=%~2"
+shift
+shift
+goto parse_args
+:repo_no_value
+echo ERROR: -Repo requires a path
+echo BUILD_EXIT=1
+exit /b 1
+:args_done
+if not defined REPO goto repo_fallback
+if not exist "%REPO%\" goto repo_missing
+cd /d "%REPO%"
+echo REPO: %CD%
+goto repo_ready
+:repo_missing
+echo ERROR: -Repo path does not exist: %REPO%
+echo BUILD_EXIT=1
+exit /b 1
+:repo_fallback
 cd /d "%~dp0.."
+echo WARNING: -Repo not given; falling back to derived repo "%CD%"
+:repo_ready
+REM  C-1 state-only dry run: write both phase states and exit BEFORE any cmake/ninja runs.
+if defined PICOPHONE_BUILD_STATE_DRYRUN goto state_dryrun
 
 REM  2026-11-20: gcc cannot create temp files under the runtime tree or %TEMP%
 REM  (the sandbox only allows the workspace). build\ is a junction into the real
@@ -34,6 +67,9 @@ if not exist "%CMAKE%" ( echo ERROR: cmake not found at %CMAKE% > "%LOG%" & echo
 if not exist "%NINJA%" ( echo ERROR: ninja not found at %NINJA% > "%LOG%" & echo BUILD_EXIT=1 >> "%LOG%" & exit /b 1 )
 
 echo ==== cmake configure ==== > "%LOG%"
+
+for /f "delims=" %%t in ('powershell -NoProfile -Command "[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()"') do set "PB_STARTED=%%t"
+call :write_state configure
 
 REM  2026-10-05: stale-cache guard (ASCII only).
 REM  Symptom hit for real: with an EXISTING build\CMakeCache.txt that records a
@@ -73,8 +109,10 @@ set CFG=%ERRORLEVEL%
 
 echo. >> "%LOG%"
 echo ==== ninja build ==== >> "%LOG%"
+call :write_state ninja
 "%NINJA%" -C build >> "%LOG%" 2>&1
 set BLD=%ERRORLEVEL%
+call :clear_state
 
 echo. >> "%LOG%"
 echo ---- artifacts ---- >> "%LOG%"
@@ -87,4 +125,21 @@ echo CMAKE_EXIT=%CFG% >> "%LOG%"
 echo BUILD_EXIT=%BLD% >> "%LOG%"
 
 if not "%BLD%"=="0" exit /b %BLD%
+exit /b 0
+
+REM ---- C-1: phase state file helpers (ASCII only) ---------------------------
+:write_state
+set "PB_PHASE=%~1"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$dsh=$env:DSH_HOME; if(-not $dsh){$dsh=Join-Path $env:USERPROFILE '.dsh'}; $repo=(Resolve-Path -LiteralPath (Get-Location).Path).Path; $norm=$repo.Replace('\','/').ToLowerInvariant(); $sha=[Security.Cryptography.SHA256]::Create(); $hex=-join ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($norm)) | ForEach-Object { $_.ToString('x2') }); $id=$hex.Substring(0,16); $dir=Join-Path $dsh 'picophone-build'; New-Item -ItemType Directory -Force -Path $dir | Out-Null; $cpid=$PID; try { $p=Get-CimInstance Win32_Process -Filter ('ProcessId='+$PID) -ErrorAction Stop; if($p){$cpid=[int]$p.ParentProcessId} } catch { $cpid=$PID }; $started=$env:PB_STARTED; if(-not $started){$started=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()}; $buildDirAbs=Join-Path $repo 'build'; $obj=@{repo=$repo; buildDir=$buildDirAbs; phase=$env:PB_PHASE; sessionId=[string]$env:DSH_SESSION_ID; pid=[int]$cpid; startedAt=[int64]$started; pinned=@()}; $json=$obj | ConvertTo-Json -Compress; $tmp=Join-Path $dir ($id+'.tmp-'+$PID); [IO.File]::WriteAllText($tmp,$json,(New-Object Text.UTF8Encoding($false))); Move-Item -LiteralPath $tmp -Destination (Join-Path $dir ($id+'.json')) -Force"
+goto :eof
+
+:clear_state
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$dsh=$env:DSH_HOME; if(-not $dsh){$dsh=Join-Path $env:USERPROFILE '.dsh'}; $repo=(Resolve-Path -LiteralPath (Get-Location).Path).Path; $norm=$repo.Replace('\','/').ToLowerInvariant(); $sha=[Security.Cryptography.SHA256]::Create(); $hex=-join ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($norm)) | ForEach-Object { $_.ToString('x2') }); $f=Join-Path (Join-Path $dsh 'picophone-build') ($hex.Substring(0,16)+'.json'); if(Test-Path -LiteralPath $f){ Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }"
+goto :eof
+
+:state_dryrun
+call :write_state configure
+if /i "%PICOPHONE_BUILD_STATE_DRYRUN%"=="configure" exit /b 0
+call :write_state ninja
+if /i "%PICOPHONE_BUILD_STATE_DRYRUN%"=="cleanup" call :clear_state
 exit /b 0

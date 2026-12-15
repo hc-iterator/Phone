@@ -37,10 +37,21 @@ param(
     # 额外传给 cmake 配置阶段的参数（每个元素自带 -D，例：'-DWBOARD_DVI_SM_CLKDIV=8'）
     [string[]]$CacheArgs = @(),
     # 构建目录名。慢扫描档请用 build_slow，免得把全速产物覆盖掉
-    [string]$BuildSub = "build"
+    [string]$BuildSub = "build",
+    # A0-3：仓库根（源码树）。给了就必须存在；没给才按脚本位置推导并警告。
+    [string]$Repo = ""
 )
 $ErrorActionPreference = 'Continue'
-Set-Location (Split-Path -Parent $PSScriptRoot)
+if ($Repo -ne "") {
+    if (-not (Test-Path -LiteralPath $Repo -PathType Container)) {
+        Write-Host "ERROR: -Repo 路径不存在: $Repo" -ForegroundColor Red
+        exit 1
+    }
+    Set-Location -LiteralPath $Repo
+} else {
+    Set-Location (Split-Path -Parent $PSScriptRoot)
+    Write-Warning "未指定 -Repo，按脚本位置推导仓库根: $((Get-Location).Path)（搬家后会失效）"
+}
 
 $cmake = "$env:USERPROFILE\.pico-sdk\cmake\v3.31.5\bin\cmake.exe"
 $ninja = "$env:USERPROFILE\.pico-sdk\ninja\v1.12.1\ninja.exe"
@@ -55,6 +66,44 @@ foreach ($f in @($cmake, $ninja, $sdk, $pt)) {
 }
 
 $buildDir = "$Project\$BuildSub"
+
+# ── C-1: 阶段状态文件（%DSH_HOME%\picophone-build\<repo hash>.json）────────────
+$stateDsh = if ($env:DSH_HOME) { $env:DSH_HOME } else { Join-Path $env:USERPROFILE '.dsh' }
+$stateDir = Join-Path $stateDsh 'picophone-build'
+$stateRepo = (Resolve-Path -LiteralPath (Get-Location).Path).Path
+$stateNorm = $stateRepo.Replace('\','/').ToLowerInvariant()
+$stateSha = [Security.Cryptography.SHA256]::Create()
+$stateHex = -join ($stateSha.ComputeHash([Text.Encoding]::UTF8.GetBytes($stateNorm)) | ForEach-Object { $_.ToString('x2') })
+$stateKey = $stateHex.Substring(0,16)
+$stateFile = Join-Path $stateDir ($stateKey + '.json')
+$stateStartedAt = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+$stateBuildDir = Join-Path $stateRepo $buildDir
+function Write-BuildState([string]$Phase) {
+    try {
+        New-Item -ItemType Directory -Force -Path $stateDir | Out-Null
+        $obj = [ordered]@{ repo=$stateRepo; buildDir=$stateBuildDir; phase=$Phase; sessionId=[string]$env:DSH_SESSION_ID; pid=$PID; startedAt=$stateStartedAt; pinned=@() }
+        $json = $obj | ConvertTo-Json -Compress
+        $tmp = Join-Path $stateDir ($stateKey + '.tmp-' + $PID)
+        [IO.File]::WriteAllText($tmp, $json, (New-Object Text.UTF8Encoding($false)))
+        Move-Item -LiteralPath $tmp -Destination $stateFile -Force
+    } catch {
+        Write-Host "WARN: 写构建状态失败: $($_.Exception.Message)" -ForegroundColor Yellow
+    }
+}
+function Remove-BuildState {
+    try { if (Test-Path -LiteralPath $stateFile) { Remove-Item -LiteralPath $stateFile -Force -ErrorAction SilentlyContinue } } catch {}
+}
+if ($env:PICOPHONE_BUILD_STATE_DRYRUN) {
+    Write-BuildState 'configure'
+    if ($env:PICOPHONE_BUILD_STATE_DRYRUN -eq 'configure') {
+        Write-Host "STATE_FILE=$stateFile"
+        exit 0
+    }
+    Write-BuildState 'ninja'
+    if ($env:PICOPHONE_BUILD_STATE_DRYRUN -eq 'cleanup') { Remove-BuildState }
+    Write-Host "STATE_FILE=$stateFile"
+    exit 0
+}
 
 switch ($Project) {
     'probe_rp2040'  { $platform = 'rp2040';       $board = 'pico';                       $exe = 'probe_rp2040' }
@@ -81,6 +130,8 @@ New-Item -ItemType Directory -Force $logDir | Out-Null
 $log = Join-Path $logDir ("build_{0}{1}.txt" -f $Project, ($BuildSub -replace '^build$',''))
 
 # ── 配置（经 cmd /c 重定向到文件，避开沙箱的管道禁区）───────────────────────
+Write-BuildState 'configure'
+try {
 Write-Host "=== 配置 $Project ($platform / $board) -> $buildDir ===" -ForegroundColor Cyan
 $cfgParts = @(
     "`"$cmake`""
@@ -107,6 +158,7 @@ if ($cfgExit -ne 0) {
 }
 
 # ── 编译 ───────────────────────────────────────────────────────────────────
+Write-BuildState 'ninja'
 Write-Host "=== 编译 ===" -ForegroundColor Cyan
 $buildCmd = "`"$cmake`" --build $buildDir"
 if ($Target) { $buildCmd += " --target $Target" }
@@ -137,3 +189,6 @@ if (-not $NoUf2) {
 Write-Host "=== 产物 ===" -ForegroundColor Cyan
 Get-ChildItem "$buildDir" -Filter '*.uf2' -ErrorAction SilentlyContinue |
     ForEach-Object { "  {0,-24} {1,8} B  {2}" -f $_.Name, $_.Length, $_.LastWriteTime }
+} finally {
+    Remove-BuildState
+}
