@@ -195,6 +195,8 @@
             name: dsh-picophone
             config:
               profileName: web
+              repo: 'C:/Users/Chen/Desktop/Pico/PicoPhone/DeepSeekCode'
+              trustDir: 'C:/Users/Chen/Desktop/Pico/_picophone_trust'
               # 本机适配（2026-11-20）：PATH 上第一个 python 是商店存根
               # （WindowsApps\python.exe，版本 0.0.0.0，不出任何输出）⇒ 指到便携版。
               python: C:\Users\Chen\.pico-sdk\python\3.12.6\python.exe
