@@ -13,7 +13,7 @@
  */
 
 window.__ModuleLoader__.load({
-  id: '@local/dsh-task-manage/tree',
+  id: '@local/dsh-task-manage',
   factory(require) {
     const React = require('react');
     const h = React.createElement;
