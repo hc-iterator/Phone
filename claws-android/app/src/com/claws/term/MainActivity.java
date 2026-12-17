@@ -54,7 +54,7 @@ public class MainActivity extends Activity implements LocalProxy.AssetSource {
         if (u == null) { if (outBuf.length() > 4000) outBuf.delete(0, outBuf.length() - 2000); return; }
         opened = true; final String url = u;
         log("OPEN " + url);
-        ui.post(() -> { try { if (USE_DIRECT) startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url))); else openViaProxy(url); } catch (Throwable e) { log("open 失败: " + e); } });
+        ui.post(() -> chooseOpen(url));
     }
 
     // ── 旧 APK 的路：LocalProxy(8099) + 降级 assets + pre-polyfill，在自家 WebView 里加载 ──
@@ -62,6 +62,37 @@ public class MainActivity extends Activity implements LocalProxy.AssetSource {
     private LocalProxy proxy;
     private static final int PROXY_PORT = 8099;
 
+    /** 拿到 DSH URL 后三选一：选浏览器 / 复制链接 / 内置打开（LocalProxy）。 */
+    private void chooseOpen(final String url) {
+        final String[] items = {"① 选浏览器打开", "② 复制链接", "③ 内置打开（LocalProxy）"};
+        new android.app.AlertDialog.Builder(this).setTitle("选择打开方式").setItems(items, (d, which) -> {
+            if (which == 0) pickBrowser(url);
+            else if (which == 1) copyLink(url);
+            else { try { openViaProxy(url); } catch (Throwable e) { log("内置打开失败: " + e); } }
+        }).show();
+    }
+
+    private void copyLink(String url) {
+        try {
+            android.content.ClipboardManager cm = (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            cm.setPrimaryClip(android.content.ClipData.newPlainText("DSH URL", url));
+            log("链接已复制到剪贴板");
+        } catch (Throwable e) { log("复制失败: " + e); }
+    }
+
+    private void pickBrowser(final String url) {
+        try {
+            Intent view = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+            java.util.List<android.content.pm.ResolveInfo> ris = getPackageManager().queryIntentActivities(view, 0);
+            final java.util.List<String> labels = new java.util.ArrayList<>(); final java.util.List<String> pkgs = new java.util.ArrayList<>();
+            for (android.content.pm.ResolveInfo ri : ris) { labels.add(String.valueOf(ri.loadLabel(getPackageManager()))); pkgs.add(ri.activityInfo.packageName); }
+            if (labels.isEmpty()) { log("没有可处理 https 的浏览器"); return; }
+            new android.app.AlertDialog.Builder(this).setTitle("选择浏览器").setItems(labels.toArray(new String[0]), (d, i) -> {
+                Intent v = new Intent(Intent.ACTION_VIEW, Uri.parse(url)); v.setPackage(pkgs.get(i));
+                try { startActivity(v); } catch (Throwable e) { log("打开浏览器失败: " + e); }
+            }).show();
+        } catch (Throwable e) { log("列浏览器失败: " + e); }
+    }
     private void openViaProxy(String url) {
         try {
             java.net.URL u = new java.net.URL(url);

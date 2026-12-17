@@ -119,12 +119,16 @@ final class LocalProxy {
             byte[] local = null;
             String mime = null;
             if (path.startsWith("/plugins") && query != null && query.contains("@deepseek-ai/")) {
-                String which;
+                String which = null;
                 if (query.contains("dsh-client-modules")) which = "dsh/plugins/combo3.out.js";
                 else if (query.contains("dsh-api-gateway")) which = "dsh/plugins/combo1.out.js";
-                else which = "dsh/plugins/combo2.out.js";
-                local = assets.read(which);
-                mime = "application/javascript; charset=utf-8";
+                else if (query.contains("dsh-webui-mobile")) which = null; // 本地无 mobile 插件降级包 → 走 forward 取上游
+                else which = null; // 其它插件本地组合没有 → 不兜底 combo2，一律 forward 上游
+                if (which != null) {
+                    local = assets.read(which);
+                    mime = "application/javascript; charset=utf-8";
+                }
+                android.util.Log.i("CludeDSH-proxy", "plugin " + (which != null ? "local " + which + " hit=" + (local != null) : "no local combo -> forward") + " q=" + query);
             } else if (path.startsWith("/assets/")) {
                 local = assets.read("dsh" + path);
                 mime = mimeOf(path);
