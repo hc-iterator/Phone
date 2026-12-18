@@ -1,25 +1,35 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.claws.term"
-    android:versionCode="75"
-    android:versionName="0.75">
+    android:versionCode="76"
+    android:versionName="0.76">
 
     <uses-sdk android:minSdkVersion="27" android:targetSdkVersion="28" />
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- 后台保活：前台服务 + 常驻通知（Android 13+ 通知可见性用 POST_NOTIFICATIONS） -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <application android:extractNativeLibs="true"
         android:icon="@mipmap/ic_launcher"
-        android:label="CludeDSH"
+        android:label="CloudDSH"
         android:usesCleartextTraffic="true"
         android:theme="@android:style/Theme.Material.NoActionBar">
-        <activity android:name=".MainActivity" android:exported="true">
+        <activity android:name=".MainActivity" android:exported="true"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
+            android:windowSoftInputMode="adjustResize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <activity android:name=".GeckoActivity" android:exported="true" />
+        <!-- 前台保活服务：连接开始即启动，常驻通知；每秒巡检 Token 生命周期 -->
+        <service android:name=".TokenKeeperService"
+            android:exported="false"
+            android:stopWithTask="false" />
     </application>
 </manifest>
 
