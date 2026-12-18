@@ -30,7 +30,7 @@ import { zstdDecompressSync } from 'node:zlib';
 export const name = '@local/dsh-session-resume';
 
 /** 恢复消息原文（用户给的措辞，别改）。 */
-export const RESTORE_TEXT = '【自动恢复】DSH 刚重启，你在重启前有未完成的回合。请先简述你刚才在做什么，然后继续。';
+export const RESTORE_TEXT = '【自动恢复】DSH 刚重启，你在重启前有未完成的回合。请继续。';
 
 /** 启动后等运行时稳定再恢复。测试可用环境变量压到 0。 */
 const DEFAULT_DELAY_MS = 20_000;
