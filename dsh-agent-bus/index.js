@@ -40,7 +40,7 @@ export const inject = ['tools'];
  * 手稿写"发送者默认等待，依旧 3 + 10"，此处按「先等 3 秒，未完成再续 10 秒」实现，总上限 13 秒。
  * 3 秒内的回话是同步式交互；超过 3 秒仍未回，续到 13 秒再判超时，避免把慢工具当成失败。
  */
-export const WAIT_PHASES_MS = [3_000, 10_000];
+export const WAIT_PHASES_MS = [180_000, 600_000];
 export const WAIT_TOTAL_MS = WAIT_PHASES_MS.reduce((a, b) => a + b, 0);
 
 /** 未完成的默认值：Agent 没声明「期待回话」时按未完成算（否则会凭空多发一次转圈）。 */
@@ -1107,7 +1107,7 @@ export function apply(ctx, config = {}) {
       const tick = (waited) => {
         if (settled) return;
         const d = waitDecision(waited);
-        if (d.done) { finish('等待超时（3+10 秒）'); return; }
+        if (d.done) { finish('等待超时（3+10 分钟）'); return; }
         const next = d.phase === 1 ? WAIT_PHASES_MS[0] : WAIT_TOTAL_MS;
         setTimeout(() => tick(next), next - waited).unref?.();
       };
