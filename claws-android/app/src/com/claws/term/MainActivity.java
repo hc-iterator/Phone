@@ -113,12 +113,20 @@ public class MainActivity extends Activity implements LocalProxy.AssetSource {
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final OkHttpClient http = new OkHttpClient();
     private volatile WebSocket ws;
+    /** ws 是否仍处于打开状态：刷新最新 token URL 必须走还开着的终端。 */
+    private volatile boolean wsConnected = false;
     private final StringBuilder outBuf = new StringBuilder();
     private volatile boolean opened = false;
     private volatile boolean upSent = false;
     private boolean upRetried = false;
     private volatile boolean polling = false;
     private int pollCount = 0;
+
+    /** 点「打开网页端」→ 先重跑 up.sh 拿新 URL 再打开；刷新期间不复用旧 URL。 */
+    private volatile boolean refreshing = false;
+    /** 刷新时要淘汰的旧 URL（轮询先读到的旧文件内容不算刷新成功）。 */
+    private volatile String staleUrl = null;
+    private static final int REFRESH_MAX_POLLS = 15; // 约 7s + 14×2s ≈ 35s 超时
 
     private volatile String activeToken = "";
     private volatile boolean connecting = false;
@@ -514,14 +522,27 @@ public class MainActivity extends Activity implements LocalProxy.AssetSource {
 
     private void updateGoButton() {
         if (go == null) return;
+        if (refreshing) {
+            go.setText("刷新链接中…");
+            go.setEnabled(false);
+            go.setAlpha(0.55f);
+            return;
+        }
         if (onTokenScreen) {
             go.setText("打开网页端");
             go.setEnabled(true);
             go.setAlpha(1f);
         } else if (urlReady) {
-            go.setText("打开Chrome浏览器");
-            go.setEnabled(true);
-            go.setAlpha(1f);
+            if (!wsConnected) {
+                // 终端会话已断：无法刷新 token URL，这一颗按钮恢复为「连接」用于整链重连。
+                go.setText("连接");
+                go.setEnabled(true);
+                go.setAlpha(1f);
+            } else {
+                go.setText("打开Chrome浏览器");
+                go.setEnabled(true);
+                go.setAlpha(1f);
+            }
         } else if (connecting) {
             go.setText("连接");
             go.setEnabled(false);
@@ -563,20 +584,97 @@ public class MainActivity extends Activity implements LocalProxy.AssetSource {
             return;
         }
         if (urlReady) {
-            // 第三步就绪：按钮此刻是「打开Chrome浏览器」，点击只切界面，不直接拉起浏览器。
+            if (!wsConnected) {
+                // 终端会话已断：整链重连（beginConnect 会重置步骤与状态）。
+                urlReady = false;
+                beginConnect();
+                return;
+            }
+            // 第三步就绪：按钮此刻是「打开Chrome浏览器」。先切到 Token 分配页（整个界面切换），
+            // 再走与 Token 分配页「打开网页端」完全相同的 openWeb() 路径：先刷新最新 token URL 再打开。
             showTokenScreen();
+            openWeb();
             return;
         }
         if (!connecting) beginConnect();
     }
 
     private void openWeb() {
-        final String u = url;
-        if (u == null || u.isEmpty()) {
+        if (refreshing) return;
+        final String old = url;
+        if (old == null || old.isEmpty() || !urlReady) {
             Toast.makeText(this, "DSH 还没有就绪，请先连接", Toast.LENGTH_SHORT).show();
             return;
         }
-        chooseOpen(u);
+        if (ws == null || !wsConnected) {
+            // 不用旧 URL 硬开：它会显示 Token 过期。返回主界面重新「连接」即可恢复终端。
+            Toast.makeText(this, "终端连接已断开，请返回主界面重新连接", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        startRefreshAndOpen(old);
+    }
+
+    /**
+     * 点「打开网页端」的真实路径（仅 UI 线程）：
+     * 不拿旧 URL 直接开；利用还开着的 ws 重跑 `bash ~/up.sh` 让 DSH 重新生成 token，
+     * 同时轮询 /tmp/dsh_token.txt；只有拿到与旧 URL 不同的新 URL 才放行打开（见 feed/onRefreshUrlReady）。
+     */
+    private void startRefreshAndOpen(final String old) {
+        if (refreshing) return;
+        refreshing = true;
+        staleUrl = old;
+        opened = false;   // 重新允许 feed 解析接下来的终端输出
+        upSent = true;    // 阻止 maybeStartUpOnPrompt/旧 startUp 再发第二次 up.sh
+        upRetried = false;
+        polling = true;
+        pollCount = 0;
+        synchronized (outBuf) { outBuf.setLength(0); }
+        pollGen++;        // 旧的轮询定时器全部作废
+        log("[refresh] 重新执行 bash ~/up.sh 获取最新 token URL");
+        updateGoButton();
+        sendInput("bash ~/up.sh\n");
+        schedulePoll(7000);
+    }
+
+    /** 刷新成功（仅 UI 线程）：换成本次新拿到的 URL，再走原有 chooseOpen。 */
+    private void onRefreshUrlReady(final String fresh) {
+        if (!refreshing) return; // 已被返回键取消
+        url = fresh;
+        urlReady = true;
+        refreshing = false;
+        staleUrl = null;
+        opened = true;
+        polling = false;
+        connecting = false;
+        log("[refresh] 已拿到最新链接，直接打开");
+        if (stepState[2] != ST_DONE) setStep(2, ST_RUNNING, "已获取最新链接，正在打开 DSH…");
+        updateGoButton();
+        chooseOpen(fresh);
+    }
+
+    /** 刷新失败/超时（仅 UI 线程）：不打开旧 URL，按钮恢复可重试。 */
+    private void refreshFailed(String msg) {
+        refreshing = false;
+        polling = false;
+        opened = true;    // 丢弃迟到的输出，避免误用
+        staleUrl = null;
+        pollGen++;
+        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show();
+        log("[refresh] " + msg);
+        if (stepState[2] != ST_DONE) setStep(2, ST_FAILED, msg);
+        updateGoButton();
+    }
+
+    /** 返回键取消刷新（仅 UI 线程）：停止轮询、保持旧状态，下次点击会重新刷新。 */
+    private void cancelRefreshIfAny() {
+        if (!refreshing) return;
+        refreshing = false;
+        polling = false;
+        opened = true;
+        staleUrl = null;
+        pollGen++;
+        log("[refresh] 已取消刷新");
+        updateGoButton();
     }
 
     private void startKeepAlive() {
@@ -777,6 +875,7 @@ public class MainActivity extends Activity implements LocalProxy.AssetSource {
 
     @Override public void onBackPressed() {
         if (onTokenScreen) {
+            cancelRefreshIfAny();
             showMainScreen();
             return;
         }
@@ -807,6 +906,9 @@ public class MainActivity extends Activity implements LocalProxy.AssetSource {
         connecting = true;
         urlReady = false;
         opened = false;
+        wsConnected = false;
+        refreshing = false;
+        staleUrl = null;
         upSent = false;
         upRetried = false;
         polling = false;
@@ -868,6 +970,13 @@ public class MainActivity extends Activity implements LocalProxy.AssetSource {
     private void pollOnce() {
         if (opened || ws == null) return;
         if (!connecting && !polling) return; // 已失败/已取消的流程不再发命令
+        if (refreshing && pollCount >= REFRESH_MAX_POLLS) {
+            // 刷新只重跑一次 up.sh：超时就不开旧链接，按钮恢复可重试
+            polling = false;
+            log("[refresh] 等待新 token 超时");
+            refreshFailed("刷新链接超时，请重试");
+            return;
+        }
         if (pollCount >= 60) {
             if (!upRetried) {
                 upRetried = true; pollCount = 0;
@@ -889,6 +998,7 @@ public class MainActivity extends Activity implements LocalProxy.AssetSource {
 
     private void feed(String s) {
         final String found;
+        final boolean asRefresh;
         synchronized (outBuf) {
             if (opened) return;
             outBuf.append(s);
@@ -896,12 +1006,27 @@ public class MainActivity extends Activity implements LocalProxy.AssetSource {
             String u = null;
             while (m.find()) { String c = m.group(); if (c.contains("/?token=") || c.contains("token=")) u = c; }
             if (u == null) { if (outBuf.length() > 4000) outBuf.delete(0, outBuf.length() - 2000); return; }
+            if (refreshing) {
+                // 刷新时若读到的还是旧 URL（up.sh 尚未重写 /tmp/dsh_token.txt），不算新链接，继续等
+                if (u.equals(staleUrl)) {
+                    if (outBuf.length() > 4000) outBuf.delete(0, outBuf.length() - 2000);
+                    return;
+                }
+                asRefresh = true;
+            } else {
+                asRefresh = false;
+            }
             opened = true;
             found = u;
         }
-        log("OPEN " + found);
         final int gen = connSeq;
-        ui.post(() -> { if (gen == connSeq) onDshUrlReady(found); });
+        if (asRefresh) {
+            log("OPEN(fresh) " + found);
+            ui.post(() -> { if (gen == connSeq && refreshing) onRefreshUrlReady(found); });
+        } else {
+            log("OPEN " + found);
+            ui.post(() -> { if (gen == connSeq) onDshUrlReady(found); });
+        }
     }
 
     /** URL 到手：第二步完成、第三步进行中；按钮文字变「打开Chrome浏览器」。不自动弹选择框。 */
@@ -1113,6 +1238,7 @@ public class MainActivity extends Activity implements LocalProxy.AssetSource {
             ws = http.newWebSocket(req, new WebSocketListener() {
                 @Override public void onOpen(final WebSocket w, Response r) {
                     if (mySeq != connSeq) return;
+                    wsConnected = true;
                     log("ws connected"); sendInput("\n");
                     ui.post(() -> { if (mySeq == connSeq) setStepDetail(1, "终端已连接，正在拉起 DSH…"); });
                     // ① 先 '\n'；看到提示符（在 onMessage 里判）或至少 1s 后再起 up.sh
@@ -1129,17 +1255,25 @@ public class MainActivity extends Activity implements LocalProxy.AssetSource {
                 }
                 @Override public void onFailure(WebSocket w, Throwable t, Response r) {
                     if (mySeq != connSeq) return;
+                    wsConnected = false;
                     log("ws fail: " + t.getMessage());
-                    if (!opened) {
-                        ui.post(() -> { if (mySeq == connSeq) failFlow("终端连接失败，请点击「连接」重试"); });
-                    }
+                    ui.post(() -> {
+                        if (mySeq != connSeq) return;
+                        if (opened) { updateGoButton(); return; } // 已有 URL 后终端断了：主界面按钮恢复「连接」可重连
+                        if (refreshing) refreshFailed("终端连接已断开，请返回主界面重新连接");
+                        else failFlow("终端连接失败，请点击「连接」重试");
+                    });
                 }
                 @Override public void onClosed(WebSocket w, int code, String reason) {
                     if (mySeq != connSeq) return;
+                    wsConnected = false;
                     log("ws closed " + code);
-                    if (!opened) {
-                        ui.post(() -> { if (mySeq == connSeq) failFlow("终端连接已关闭，请点击「连接」重试"); });
-                    }
+                    ui.post(() -> {
+                        if (mySeq != connSeq) return;
+                        if (opened) { updateGoButton(); return; }
+                        if (refreshing) refreshFailed("终端连接已断开，请返回主界面重新连接");
+                        else failFlow("终端连接已关闭，请点击「连接」重试");
+                    });
                 }
             });
         } catch (Throwable t) {
