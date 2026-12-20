@@ -1,3 +1,18 @@
+# dsh-agent-bus
+
+## 2026-12-19 口径：问话 / 派活合并，发完即回，回话触发通知
+
+- **一个接口 `cmd_send`**：问话与派活都用它；已删除 `await` / `expectsReply` 两个开关（不再是两种调用方式）。
+- **发完立即返回**：`awaitReplies()`、`WAIT_PHASES_MS=[180000,600000]` 与定时等待全部删除；插件不设任何后台定时器。
+- **回话触发**（全部立即把 `【Agent 消息·reply】` 作为异步消息通知发起者，发起者 idle 也照样送达）：
+  - worker 调 `returnOK()` → 回「回话·OK」；
+  - worker 调 `returnQuestion({ message })`（也接受 `text`）→ 回「回话·question」+ 消息；
+  - worker 啥都没调、直接输出 → 该轮 `assistant/message` 的文本也算回话。
+- 每次 `cmd_send` 给某个 worker 开一条回话链；回话一次即收尾（`returnOK` 后再输出不会重复通知）。
+- **前台等 1 分钟是界面 / 发起侧自己的等待，不属于本插件**；插件侧没有阻塞，也没有后台等待。
+- 旧的 `cmd_reply` 保留兼容；`agent_send` / `agent_broadcast` 行为不变。
+
+自测：`node --test v13.test.mjs` → `RESULT: 16/16 passed`。
 
 ## 轮末 ack（report_ack）
 
