@@ -33,6 +33,7 @@ public final class TokenKeeper {
     public static final String REASON_EXPIRED = "时间到";
     public static final String REASON_COST = "金额过 1.1";
     public static final String REASON_HANDSHAKE = "新 Token 已接入完成(双方握手)";
+    public static final String REASON_CLEANUP = "轮换清理：活跃密钥>3，删最旧";
 
     /** 台账变化（分配/清除/用量更新）时发出的包内广播。 */
     public static final String ACTION_CHANGED = "com.claws.term.action.TOKEN_LEDGER_CHANGED";
@@ -53,8 +54,16 @@ public final class TokenKeeper {
         public final String state;
         public final String reason;
         public final long deletedAt;
+        /** v0.89：真实分配信息。rawKey 只用于 POST 给云端 token-agent，绝不写日志。 */
+        public final String rawKey;
+        public final String name;
+        public final String keyFp;
+        public final String trackingId;
+        public final String sensitiveId;
+        public final long createdAtSec;
 
-        Record(String id, String masked, long issuedAt, double spentCny, String state, String reason, long deletedAt) {
+        Record(String id, String masked, long issuedAt, double spentCny, String state, String reason, long deletedAt,
+               String rawKey, String name, String keyFp, String trackingId, String sensitiveId, long createdAtSec) {
             this.id = id;
             this.masked = masked;
             this.issuedAt = issuedAt;
@@ -62,6 +71,12 @@ public final class TokenKeeper {
             this.state = state;
             this.reason = reason;
             this.deletedAt = deletedAt;
+            this.rawKey = rawKey;
+            this.name = name;
+            this.keyFp = keyFp;
+            this.trackingId = trackingId;
+            this.sensitiveId = sensitiveId;
+            this.createdAtSec = createdAtSec;
         }
 
         public boolean isActive() { return STATE_ACTIVE.equals(state); }
@@ -76,6 +91,12 @@ public final class TokenKeeper {
         String state = STATE_ACTIVE;
         String reason = "";
         long deletedAt;
+        String rawKey = "";
+        String name = "";
+        String keyFp = "";
+        String trackingId = "";
+        String sensitiveId = "";
+        long createdAtSec = 0L;
     }
 
     private final Context ctx;
@@ -123,6 +144,68 @@ public final class TokenKeeper {
     }
 
     /**
+     * v0.89：登记一把真实从 platform 分配到的 key（带 rawKey 以便发云端 + 删除凭据字段）。
+     * rawKey/sensitiveId 只存 app 私有 SharedPreferences；绝不写日志/展示。
+     */
+    public Record allocateKey(String rawKey, String name, String keyFp, String trackingId, String sensitiveId, long createdAtSec) {
+        if (rawKey == null || rawKey.trim().isEmpty()) throw new IllegalArgumentException("raw key is empty");
+        long t = System.currentTimeMillis();
+        Record snap;
+        synchronized (lock) {
+            Rec r = new Rec();
+            r.id = UUID.randomUUID().toString();
+            r.masked = maskToken(rawKey);
+            r.issuedAt = t;
+            r.spentCny = 0d;
+            r.state = STATE_ACTIVE;
+            r.reason = "";
+            r.deletedAt = 0L;
+            r.rawKey = rawKey.trim();
+            r.name = name == null ? "" : name;
+            r.keyFp = keyFp == null ? "" : keyFp;
+            r.trackingId = trackingId == null ? "" : trackingId;
+            r.sensitiveId = sensitiveId == null ? "" : sensitiveId;
+            r.createdAtSec = createdAtSec;
+            recs.add(0, r);
+            saveLocked();
+            snap = snapshotLocked(r);
+        }
+        changed();
+        return snap;
+    }
+
+    /** 云端 REPORTED（到 0.8~0.9）后把旧 key 标成 retired：不再当当前钥，等平台用量 >1.1 再删。 */
+    public boolean markRetired(String id, String reason) {
+        boolean ok = false;
+        synchronized (lock) {
+            Rec r = findLocked(id);
+            if (r != null && STATE_ACTIVE.equals(r.state)) {
+                r.state = "retired";
+                r.reason = reason == null ? "" : reason;
+                saveLocked();
+                ok = true;
+            }
+        }
+        if (ok) changed();
+        return ok;
+    }
+
+    /** 旧钥清理：调用 platform delete 成功后，把台账记录标 deleted 并保留原因。 */
+    public boolean markDeleted(String id, String reason) {
+        boolean ok = false;
+        synchronized (lock) {
+            Rec r = findLocked(id);
+            if (r != null && !STATE_DELETED.equals(r.state)) {
+                deleteLocked(r, reason == null ? "" : reason, System.currentTimeMillis());
+                saveLocked();
+                ok = true;
+            }
+        }
+        if (ok) changed();
+        return ok;
+    }
+
+    /**
      * 上报某把 Token 的累计花费（CNY，由手机端 usage 巡检给出）。
      * 超过 ¥1.1 立即删并记原因「金额过 1.1」。返回是否有变化。
      */
@@ -131,7 +214,7 @@ public final class TokenKeeper {
         boolean updated = false;
         synchronized (lock) {
             Rec r = findLocked(id);
-            if (r == null || !STATE_ACTIVE.equals(r.state)) return false;
+            if (r == null || STATE_DELETED.equals(r.state)) return false;
             if (Double.compare(r.spentCny, spentCny) != 0) {
                 r.spentCny = spentCny;
                 updated = true;
@@ -156,7 +239,7 @@ public final class TokenKeeper {
         synchronized (lock) {
             Rec keep = newTokenId == null ? null : findLocked(newTokenId);
             for (Rec r : recs) {
-                if (!STATE_ACTIVE.equals(r.state)) continue;
+                if (STATE_DELETED.equals(r.state)) continue;
                 if (keep != null && r.id.equals(keep.id)) continue;
                 deleteLocked(r, REASON_HANDSHAKE, now);
                 n++;
@@ -177,10 +260,8 @@ public final class TokenKeeper {
         synchronized (lock) {
             for (Rec r : recs) {
                 if (!STATE_ACTIVE.equals(r.state)) continue;
-                if (now - r.issuedAt >= TTL_MS) {
-                    deleteLocked(r, REASON_EXPIRED, now);
-                    n++;
-                } else if (r.spentCny > COST_LIMIT_CNY) {
+                // v0.89：新规则按金额（platform usage > ¥1.1）删除，不再按旧 10 分钟 TTL 自动到期。
+                if (r.spentCny > COST_LIMIT_CNY) {
                     deleteLocked(r, REASON_COST, now);
                     n++;
                 }
@@ -234,7 +315,8 @@ public final class TokenKeeper {
     }
 
     private static Record snapshotLocked(Rec r) {
-        return new Record(r.id, r.masked, r.issuedAt, r.spentCny, r.state, r.reason, r.deletedAt);
+        return new Record(r.id, r.masked, r.issuedAt, r.spentCny, r.state, r.reason, r.deletedAt,
+                r.rawKey, r.name, r.keyFp, r.trackingId, r.sensitiveId, r.createdAtSec);
     }
 
     private void loadLocked() {
@@ -253,6 +335,12 @@ public final class TokenKeeper {
                 r.state = o.optString("state", STATE_ACTIVE);
                 r.reason = o.optString("reason", "");
                 r.deletedAt = o.optLong("deletedAt", 0L);
+                r.rawKey = o.optString("rawKey", "");
+                r.name = o.optString("name", "");
+                r.keyFp = o.optString("keyFp", "");
+                r.trackingId = o.optString("trackingId", "");
+                r.sensitiveId = o.optString("sensitiveId", "");
+                r.createdAtSec = o.optLong("createdAtSec", 0L);
                 if (!r.id.isEmpty() && !r.masked.isEmpty() && r.issuedAt > 0L) recs.add(r);
             }
         } catch (Throwable ignored) {
@@ -272,6 +360,12 @@ public final class TokenKeeper {
                 o.put("state", r.state);
                 o.put("reason", r.reason);
                 o.put("deletedAt", r.deletedAt);
+                o.put("rawKey", r.rawKey);
+                o.put("name", r.name);
+                o.put("keyFp", r.keyFp);
+                o.put("trackingId", r.trackingId);
+                o.put("sensitiveId", r.sensitiveId);
+                o.put("createdAtSec", r.createdAtSec);
                 arr.put(o);
             }
             prefs.edit().putString(KEY_RECORDS, arr.toString()).apply();
