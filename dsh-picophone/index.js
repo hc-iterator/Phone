@@ -34,9 +34,10 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { currentGate, gates, createGate, pausableTimeout } from './pause-core.js';
 
 export const name = 'dsh-picophone';
 export const inject = ['tools'];
@@ -508,6 +509,164 @@ function buildWriteGuard(cfg, execution) {
     if (cfg && cfg.logger && typeof cfg.logger.warn === 'function') cfg.logger.warn(`dsh-picophone: build guard THREW ${err && err.message}`);
   }
   return undefined;
+}
+
+// ── P24②：越界写守卫 —— write / edit / apply_patch 只能落在调用者工作区 / 授权路径 ─────
+//
+// 口径（用户定）：write 与 edit 都是「写」；apply_patch 也直接改文件，一并走同一条边界。
+//   · 谁：execution.agent —— 这次工具调用的发起者（不是模块级 currentAgent，不是 cfg.root）。
+//   · 工作区：ctx.sandboxPolicy.resolve({ session }).workspaceRoot —— 与 DSH 文件沙箱
+//     workspace-write 的根同一个（= workingDirectory.get(session)：Host 改过目录就跟着改，
+//     subagent 默认继承父会话 cwd）。没有该服务时依次退 workingDirectory → header.cwd → defaultDirectory。
+//   · 授权路径：同一份 policy 的 additionalWritableRoots —— 配置里的全局额外可写目录 +
+//     这个 session 经 sandboxPolicy.registerWritableRoot() 临时登记的目录（如 git 共用目录）。
+//     只认这一个来源；不把 %TEMP%、cfg.root、cfg.trustDir 或别人的工作区当公共白名单。
+//   · 独立于 sandbox mode：danger-full-access 下也照样拦（越界写限制是 ToolGuard 自己的口径）；
+//     参数里的 sandbox_permissions 不豁免（授权路径只能来自上面那份 policy）。
+//   · 目标：write/edit 只看 arguments.file_path（不看 content 之类的正文，避免误伤）；
+//     apply_patch 从 patch 的 *** Add/Update/Delete File / *** Move to 头里取全部目标。
+//   · 判定：相对路径按 policy.workspaceRoot 解（与工具自己解相对路径的 cwd 同一个）；
+//     再取真实路径（realGuardPath：junction / 符号链接 / 8.3 短名），要求真实路径落在某个
+//     允许根的真实路径之下。**只看真实路径**：工作区里的 junction 指向外面时，字面在区内不算数。
+//   · 失败关闭：算不出边界 / 守卫自身异常 ⇒ 拒绝 write/edit，不能"算不出来就放行"。
+//   · 报错：字符串返回是 ctx.tools.guard 的合法拒绝形式，会原样作为工具错误 reason 回给模型，
+//     里面写清 工具、目标、调用者工作区、授权路径。
+
+const WRITE_GUARD_TOOLS = new Set(['write', 'edit', 'apply_patch']);
+
+/** 真实路径是否在某个（已归一化的）真实根之下；按路径段比较，防 ws 误伤 ws2。 */
+function guardPathUnder(child, root) {
+  const c = String(child ?? '');
+  const r = String(root ?? '');
+  if (!c || !r) return false;
+  if (c === r) return true;
+  return c.startsWith(r.endsWith('/') ? r : `${r}/`);
+}
+
+/** 取本次调用的允许边界：workspaceRoot + additionalWritableRoots（全部来自 DSH 的 sandboxPolicy）。 */
+function resolveWriteBoundary(cfg, ctx, execution) {
+  const get = (name) => {
+    try { return ctx && typeof ctx.get === 'function' ? ctx.get(name) : undefined; } catch { return undefined; }
+  };
+  const agent = execution && execution.agent;
+  const session = agent && agent.session;
+  const policySvc = get('sandboxPolicy');
+  const policy = policySvc && typeof policySvc.resolve === 'function'
+    ? policySvc.resolve(session ? { session } : {})
+    : undefined;
+
+  let workspaceRoot = policy && policy.workspaceRoot;
+  if (!workspaceRoot) {
+    const wd = get('workingDirectory');
+    if (wd && typeof wd.get === 'function' && session) workspaceRoot = wd.get(session);
+    if (!workspaceRoot && session && session.header) workspaceRoot = session.header.cwd;
+    if (!workspaceRoot && wd && wd.defaultDirectory) workspaceRoot = wd.defaultDirectory;
+  }
+  if (!workspaceRoot && cfg && cfg.root) workspaceRoot = cfg.root;
+  if (!workspaceRoot) return { error: '没有 sandboxPolicy / workingDirectory / session.header.cwd 可用来确定调用者工作区' };
+
+  const absoluteWorkspace = path.resolve(String(workspaceRoot));
+  const extras = [];
+  if (policy && Array.isArray(policy.additionalWritableRoots)) {
+    for (const raw of policy.additionalWritableRoots) {
+      if (typeof raw !== 'string') continue;
+      const s = raw.trim();
+      if (s === '' || !path.isAbsolute(s)) continue; // 相对路径不算授权路径（DSH 同样要求绝对）
+      const abs = path.resolve(s);
+      if (!extras.includes(abs)) extras.push(abs);
+    }
+  }
+  return { workspaceRoot: absoluteWorkspace, additionalRoots: extras };
+}
+
+/** 从 apply_patch 的 patch 文本里取所有目标路径（与 dsh-fs-patch parse 的头识别同口径）。 */
+function extractApplyPatchPaths(input) {
+  const ADD = '*** Add File: ';
+  const DEL = '*** Delete File: ';
+  const UPD = '*** Update File: ';
+  const MOVE = '*** Move to: ';
+  const END = '*** End Patch';
+  const out = [];
+  const seen = new Set();
+  const add = (value) => {
+    const v = String(value ?? '').trim();
+    if (v !== '' && !seen.has(v)) { seen.add(v); out.push(v); }
+  };
+  let text = String(input ?? '').replace(/^\p{White_Space}+/u, '').replace(/\p{White_Space}+$/u, '');
+  let lines = text.split(/\r?\n/u);
+  // 与 dsh-fs-patch 的 patchLines 一致：可选的 EOF heredoc 外壳
+  if (lines.length >= 4 && ["<<EOF", "<<'EOF'", '<<"EOF"'].includes(lines[0]) && lines[lines.length - 1].endsWith('EOF')) lines = lines.slice(1, -1);
+  let kind = null;
+  let ended = false;
+  for (let i = 1; i < lines.length; i += 1) {
+    const raw = lines[i];
+    const last = i === lines.length - 1;
+    const header = kind === 'update' && !last ? raw.replace(/\s+$/u, '') : raw.trim();
+    if (ended) continue;
+    if (header === END) { ended = true; continue; }
+    if (header.startsWith(ADD)) { add(header.slice(ADD.length)); kind = 'add'; continue; }
+    if (header.startsWith(DEL)) { add(header.slice(DEL.length)); kind = 'delete'; continue; }
+    if (header.startsWith(UPD)) { add(header.slice(UPD.length)); kind = 'update'; continue; }
+    if (kind === 'update') {
+      const t = raw.replace(/\s+$/u, '');
+      if (t.startsWith(MOVE)) add(t.slice(MOVE.length));
+    }
+  }
+  return out;
+}
+
+/** 与 DSH 文件层 `expandHomePrefix` 同口径：`~` / `~/…` / Windows 的 `~\…` 展开到家目录。 */
+function expandBoundaryHome(raw) {
+  const s = String(raw ?? '');
+  if (s === '~' || s.startsWith('~/') || (process.platform === 'win32' && s.startsWith('~\\'))) {
+    return `${homedir()}${s.slice(1)}`;
+  }
+  return s;
+}
+
+/** 越界写守卫主体：返回拒绝理由字符串，或 undefined（放行 / 不是写类工具）。 */
+function writeBoundaryGuard(cfg, ctx, execution) {
+  try {
+    const name = execution && execution.name;
+    if (!WRITE_GUARD_TOOLS.has(name)) return undefined;
+    const args = execution && execution.arguments;
+    let targets;
+    if (name === 'write' || name === 'edit') {
+      const filePath = args && args.file_path;
+      if (typeof filePath !== 'string' || filePath.trim() === '') return undefined; // 参数不合法留给工具自己的校验
+      targets = [filePath];
+    } else {
+      const input = args && args.input;
+      if (typeof input !== 'string' || input.trim() === '') return undefined;
+      targets = extractApplyPatchPaths(input);
+    }
+    if (!targets || targets.length === 0) return undefined;
+
+    const boundary = resolveWriteBoundary(cfg, ctx, execution);
+    const who = execution && execution.agent && execution.agent.session && execution.agent.session.id;
+    if (boundary.error) {
+      return `越界写守卫：无法确定调用者工作区，已按拒绝处理（${boundary.error}）。\n  工具: ${name}\n  目标: ${targets.join(' ; ')}${who ? `\n  会话: ${who}` : ''}`;
+    }
+    const roots = [boundary.workspaceRoot, ...boundary.additionalRoots].map((given) => ({ given, real: realGuardPath(given) }));
+    for (const raw of targets) {
+      // 相对路径按 workspaceRoot 解；`~` 先展开（DSH 的 fs.resolve 会展开，不展开会把它当成区内的字面 `~` 目录）。
+      const lexical = guardNormalizePath(path.resolve(boundary.workspaceRoot, expandBoundaryHome(raw)));
+      const real = realGuardPath(lexical);
+      if (roots.some((r) => guardPathUnder(real, r.real))) continue;
+      const shown = raw === real ? raw : `${raw}（真实路径 ${real}）`;
+      const grants = boundary.additionalRoots.length > 0 ? boundary.additionalRoots.join(' ; ') : '（无）';
+      return [
+        `越界写已拦截（${name}）：目标不在调用者工作区 / 授权路径内。`,
+        `  目标: ${shown}`,
+        `  调用者工作区: ${boundary.workspaceRoot}${who ? `（会话 ${who}）` : ''}`,
+        `  授权路径: ${grants}`,
+        '  写入必须落在以上目录之内；如确需写入该处，请让用户把这个目录登记为本会话的授权路径（sandboxPolicy.additionalWritableRoots）。',
+      ].join('\n');
+    }
+    return undefined;
+  } catch (err) {
+    return `越界写守卫异常，已按拒绝处理（未写入）：${err && err.message ? err.message : String(err)}`;
+  }
 }
 
 const ANSI_RE = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
@@ -1075,11 +1234,14 @@ function runProcess(file, args, options = {}) {
       }
     });
 
+    // 可暂停化：子进程进闸门（暂停时整棵进程树 NtSuspend），超时计时器暂停期间冻结。
+    const gate = currentGate.getStore();
+    if (gate) gate.trackChild(child);
     let settled = false;
     let timedOut = false;
     const timer =
       Number.isFinite(timeoutMs) && timeoutMs > 0
-        ? setTimeout(() => {
+        ? pausableTimeout(gate, () => {
             timedOut = true;
             killTree(child);
           }, timeoutMs)
@@ -1093,7 +1255,7 @@ function runProcess(file, args, options = {}) {
     const finish = (code, sig) => {
       if (settled) return;
       settled = true;
-      if (timer) clearTimeout(timer);
+      if (timer) timer.clear();
       if (signal) signal.removeEventListener('abort', onAbort);
       resolve({
         ok: code === 0 && !timedOut,
@@ -1110,7 +1272,7 @@ function runProcess(file, args, options = {}) {
     child.on('error', (error) => {
       if (settled) return;
       settled = true;
-      if (timer) clearTimeout(timer);
+      if (timer) timer.clear();
       if (signal) signal.removeEventListener('abort', onAbort);
       resolve({
         ok: false,
@@ -1703,8 +1865,8 @@ function sessionList() {
 
 function sessionTouch(cfg, s) {
   s.lastUsed = Date.now();
-  if (s.timer) clearTimeout(s.timer);
-  s.timer = setTimeout(() => {
+  if (s.timer) s.timer.clear();
+  s.timer = pausableTimeout(s.gate, () => {
     sessionClose(cfg, s.id, '空闲超时自动关闭');
   }, cfg.sessionIdleMs);
   if (s.timer.unref) s.timer.unref();
@@ -1717,7 +1879,9 @@ function sessionRequest(s, message, timeoutMs) {
       resolve({ ok: false, event: 'busy', text: `会话 ${s.id} 还有一个请求在途，稍后再试。` });
       return;
     }
-    const timer = setTimeout(() => {
+    const gate = currentGate.getStore();
+    if (gate) { s.gate = gate; gate.trackChild(s.child); }
+    const timer = pausableTimeout(gate, () => {
       s.pending = null;
       resolve({ ok: false, event: 'timeout', text: `会话 ${s.id} 在 ${timeoutMs}ms 内没有任何回应（端口卡住或板子没反应）。` });
     }, timeoutMs);
@@ -1725,7 +1889,7 @@ function sessionRequest(s, message, timeoutMs) {
     try {
       s.child.stdin.write(`${JSON.stringify(message)}\n`);
     } catch (error) {
-      clearTimeout(timer);
+      timer.clear();
       s.pending = null;
       resolve({ ok: false, event: 'error', text: `写入会话失败: ${error && error.message ? error.message : error}` });
     }
@@ -1749,7 +1913,7 @@ function onSessionData(cfg, s, chunk) {
     const pending = s.pending;
     if (!pending) continue;
     s.pending = null;
-    clearTimeout(pending.timer);
+    pending.timer.clear();
     if (event.event === 'opened') s.port = event.port ?? s.port;
     pending.resolve({
       ok: event.event !== 'error',
@@ -1837,7 +2001,7 @@ async function sessionOpen(cfg, args, ctx = {}) {
     s.stderr = `${s.stderr}${chunk}`.slice(-4000);
   });
   child.on('close', () => {
-    if (s.timer) clearTimeout(s.timer);
+    if (s.timer) s.timer.clear();
     sessions.delete(id);
     releaseRigLock(s.lock);
   });
@@ -1889,7 +2053,7 @@ function sessionClose(cfg, id, why) {
   const s = sessions.get(id);
   if (!s) return { ok: false, text: `没有会话 ${id}。` };
   sessions.delete(id);
-  if (s.timer) clearTimeout(s.timer);
+  if (s.timer) s.timer.clear();
   try {
     s.child.stdin.write(`${JSON.stringify({ cmd: 'close' })}\n`);
     s.child.stdin.end();
@@ -2842,6 +3006,21 @@ const OPS = {  status: opStatus,
 
 const OUTPUT_SCHEMA = { type: 'object', additionalProperties: true };
 
+// 接口可暂停化：这五类长调用进「后台任务」栏，并经暂停闸门挂起/恢复。
+const PAUSABLE_OPS = new Set(['build', 'run', 'exec', 'console', 'serial']);
+
+function jobLabel(name, args) {
+  const a = args ?? {};
+  const bits = [];
+  if (a.target) bits.push(String(a.target));
+  if (a.script) bits.push(String(a.script));
+  if (a.file) bits.push(String(a.file));
+  if (a.op) bits.push(String(a.op));
+  if (a.sessionId) bits.push(String(a.sessionId));
+  const s = `pico_${name}${bits.length ? ' ' + bits.join(' ') : ''}`;
+  return s.length > 160 ? `${s.slice(0, 157)}…` : s;
+}
+
 function tool(cfg, name, description, parameters, opName) {
   return {
     name: `pico_${name}`,
@@ -2855,7 +3034,58 @@ function tool(cfg, name, description, parameters, opName) {
     },
     async execute(args, exec) {
       const sessionId = exec?.agent?.id ?? cfg.agentsService?.currentInitiator?.()?.id ?? null;
-      return await OPS[opName](cfg, args ?? {}, { sessionId });
+      const run = () => OPS[opName](cfg, args ?? {}, { sessionId });
+      const jobs = cfg.jobsService;
+      if (!jobs || !PAUSABLE_OPS.has(opName)) return await run();
+      const gate = createGate();
+      gate.owner = exec?.agent?.id ?? sessionId ?? null;
+      let result;
+      let jobId;
+      let jobOwner;
+      try {
+        const spec = {
+          kind: 'pico',
+          label: jobLabel(name, args),
+          run(handle) {
+            gate.bind(handle);
+            gates.set(handle.id, gate);
+            const done = (async () => {
+              try {
+                result = await currentGate.run(gate, run);
+                const text = typeof result?.text === 'string' ? result.text : JSON.stringify(result);
+                try { handle.append(`${text}\n`); } catch {}
+                return result && result.ok === false
+                  ? { status: 'failed', detail: 'tool returned ok:false' }
+                  : { status: 'completed' };
+              } catch (error) {
+                return { status: 'failed', detail: String(error && error.message ? error.message : error) };
+              } finally {
+                gates.delete(handle.id);
+              }
+            })();
+            return { cancel: (reason) => gate.cancel(reason), done };
+          },
+        };
+        if (exec?.agent?.id) spec.owner = exec.agent.id;
+        if (exec?.callId) spec.toolCall = { callId: exec.callId, rootCallId: exec.rootCallId ?? exec.callId };
+        jobOwner = spec.owner;
+        jobId = jobs.start(spec);
+      } catch (error) {
+        return await run();
+      }
+      // 等结算：暂停时 jobs.wait 仍可能只是超时返回 running，继续等（超时由 runProcess 的可暂停计时器管）。
+      try {
+        for (;;) {
+          const v = await jobs.wait(jobId, 1000, jobOwner, exec?.signal);
+          if (v.status !== 'running' && v.status !== 'stopping') break;
+        }
+      } catch (error) {
+        try { jobs.kill(jobId, jobOwner, 'tool call aborted'); } catch {}
+      }
+      if (result === undefined) {
+        return { ok: false, text: `任务 ${jobId} 已结束但没有返回结果（可能被取消）。` };
+      }
+      return result;
     },
   };
 }
@@ -3071,6 +3301,52 @@ function buildToolDefinitions(cfg) {
       },
       'exec',
     ),
+    {
+      name: 'pico_job_pause',
+      description: 'Pause (suspend, NOT kill) a running pausable Pico background job — pico_build / pico_run / pico_exec / pico_console / pico_serial. The job was registered in the background-jobs panel when it started; pausing freezes its child process tree and its timeout budget, and the panel shows "⏸ 已暂停（paused）". Resume with pico_job_resume; nothing is lost.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['jobId'],
+        properties: { jobId: { type: 'string', description: 'Job id from the background-jobs panel (pico-…).' } },
+      },
+      output: {
+        schema: OUTPUT_SCHEMA,
+        render: (_args, value) => [{ type: 'text', text: typeof value?.text === 'string' ? value.text : JSON.stringify(value) }],
+      },
+      async execute(args, exec) {
+        const id = String(args?.jobId ?? '');
+        const gate = gates.get(id);
+        const caller = exec?.agent?.id ?? cfg.agentsService?.currentInitiator?.()?.id ?? null;
+        if (!gate) return { ok: false, text: `没有可暂停的 Pico 任务 ${id}（可能已结束，或不是 pico_build/run/exec/console/serial）。` };
+        if (gate.owner && caller !== gate.owner) return { ok: false, text: '不能操作别的会话的任务。' };
+        const changed = await gate.pause();
+        return { ok: true, text: changed ? `已暂停 ${id}：子进程已挂起，计时器冻结。用 pico_job_resume 恢复。` : `${id} 已经是暂停状态。` };
+      },
+    },
+    {
+      name: 'pico_job_resume',
+      description: 'Resume a Pico background job paused by pico_job_pause. The suspended process tree continues exactly where it stopped and the timeout budget continues from its remaining time.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['jobId'],
+        properties: { jobId: { type: 'string', description: 'Job id returned when the job was paused.' } },
+      },
+      output: {
+        schema: OUTPUT_SCHEMA,
+        render: (_args, value) => [{ type: 'text', text: typeof value?.text === 'string' ? value.text : JSON.stringify(value) }],
+      },
+      async execute(args, exec) {
+        const id = String(args?.jobId ?? '');
+        const gate = gates.get(id);
+        const caller = exec?.agent?.id ?? cfg.agentsService?.currentInitiator?.()?.id ?? null;
+        if (!gate) return { ok: false, text: `没有已暂停的 Pico 任务 ${id}（可能已结束）。` };
+        if (gate.owner && caller !== gate.owner) return { ok: false, text: '不能操作别的会话的任务。' };
+        const changed = await gate.resume();
+        return { ok: true, text: changed ? `已恢复 ${id}：进程继续运行。` : `${id} 没有暂停。` };
+      },
+    },
   ];
 }
 
@@ -3294,6 +3570,10 @@ export async function apply(ctx, rawConfig) {
   ctx.inject(['shell'], (shellCtx) => {
     sandboxContext = { shell: shellCtx.shell, workspaceRoot: cfg.root };
   });
+  // 接口可暂停化：长调用登记进 DSH 的 jobs（后台任务栏），暂停闸门挂在 jobId 上。
+  ctx.inject(['jobs'], (jobsCtx) => {
+    if (jobsCtx.jobs && typeof jobsCtx.jobs.start === 'function') cfg.jobsService = jobsCtx.jobs;
+  });
   // 审批服务：指纹不符时由 AI 发起申请、人点同意（不用人记任何命令）
   cfg.pluginCtx = ctx;
   ctx.inject(['approval'], (approvalCtx) => {
@@ -3319,13 +3599,16 @@ export async function apply(ctx, rawConfig) {
   }
 
   // ---- C-3：ToolGuard（§7）—— 构建期间禁止改 buildDir / 待编源码 ------------
+  // ---- P24②：同一道 guard 再加一层「越界写」—— write/edit/apply_patch 只能写调用者工作区/授权路径
   if (ctx.tools && typeof ctx.tools.guard === 'function') {
     try {
       ctx.effect(() => {
-        const dispose = ctx.tools.guard((execution) => buildWriteGuard(cfg, execution));
+        const dispose = ctx.tools.guard((execution) => (
+          buildWriteGuard(cfg, execution) ?? writeBoundaryGuard(cfg, ctx, execution)
+        ));
         return typeof dispose === 'function' ? dispose : () => {};
       }, 'dsh-picophone: build guard');
-      if (ctx.logger && typeof ctx.logger.info === 'function') ctx.logger.info('dsh-picophone: build guard 已挂载 (tools.guard)');
+      if (ctx.logger && typeof ctx.logger.info === 'function') ctx.logger.info('dsh-picophone: build guard + 越界写守卫 已挂载 (tools.guard)');
     } catch (err) {
       if (ctx.logger && typeof ctx.logger.warn === 'function') ctx.logger.warn(`dsh-picophone: 注册 build guard 失败: ${err && err.message}`);
     }
@@ -3373,6 +3656,7 @@ export async function apply(ctx, rawConfig) {
  */
 export const _test = {
   resolveConfig,
+  buildToolDefinitions,
   isDirectory,
   resolveExplicitPath,
   trustBase,
@@ -3400,6 +3684,12 @@ export const _test = {
   hasFullwidthChar,
   lockedPathsOf,
   buildWriteGuard,
+  // P24② 越界写守卫
+  WRITE_GUARD_TOOLS,
+  resolveWriteBoundary,
+  extractApplyPatchPaths,
+  expandBoundaryHome,
+  writeBoundaryGuard,
   // 第 5 步：指纹 / tainted
   discoverGitRepos,
   fingerprintBuildTree,
@@ -3407,6 +3697,3 @@ export const _test = {
   opFlash,
   opBuild,
 };
-
-
-
