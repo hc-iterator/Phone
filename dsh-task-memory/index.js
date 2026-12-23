@@ -25,6 +25,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { randomUUID } from 'node:crypto';
+import { Worker } from 'node:worker_threads';
 
 export const name = '@local/dsh-task-memory';
 export const inject = ['tools'];
@@ -866,7 +867,7 @@ function buildTools(cfg, log) {
 
 // ────────────────────────────────────────────────────────────── 插件
 
-export function apply(ctx, config) {
+export function applyLegacy(ctx, config) {
   const cfg = { ...DEFAULT_CONFIG, ...(config || {}) };
   const log = (msg) => {
     try { ctx.logger?.info?.(`[task-memory] ${msg}`); } catch { /* ignore */ }
@@ -970,4 +971,144 @@ export function apply(ctx, config) {
   } catch (err) {
     log('agent/created install failed: ' + (err && err.message ? err.message : String(err)));
   }
+}
+
+/**
+ * 事件循环修复：任务卡扫描、逐字符 token 估算、raw 追加、换出写盘及所有
+ * 可变内存状态（豁免/USAGE/冷却）都留在持久 worker。主线程的工具与
+ * tools/pre-execute 只剩 await RPC；系统提示 text() 只返回内存缓存。
+ * 旧的 applyLegacy 保留作唯一业务实现（同步导出继续供既有自测使用）。
+ */
+function createTaskWorker(config, log) {
+  let worker = null;
+  let seq = 0;
+  const pending = new Map();
+  const caches = new Map();
+
+  const failAll = (err) => {
+    const error = err instanceof Error ? err : new Error(String(err || 'task worker stopped'));
+    for (const p of pending.values()) p.reject(error);
+    pending.clear();
+  };
+
+  function ensure() {
+    if (worker) return worker;
+    worker = new Worker(new URL('./lib/task-worker.js', import.meta.url), { workerData: { config } });
+    worker.on('message', (msg) => {
+      const p = pending.get(msg && msg.id);
+      if (!p) return;
+      pending.delete(msg.id);
+      if (msg.error) p.reject(new Error(msg.error));
+      else p.resolve(msg);
+    });
+    worker.on('error', (err) => { failAll(err); worker = null; });
+    worker.on('exit', (code) => { failAll(new Error(`task worker exited ${code}`)); worker = null; });
+    return worker;
+  }
+
+  function call(op, payload = {}) {
+    const target = ensure();
+    const id = ++seq;
+    return new Promise((resolve, reject) => {
+      pending.set(id, { resolve, reject });
+      try { target.postMessage({ id, op, ...payload }); }
+      catch (err) { pending.delete(id); reject(err); }
+    });
+  }
+
+  function putText(agentId, msg) {
+    if (!agentId || !msg || typeof msg.out !== 'string') return;
+    const c = caches.get(agentId);
+    if (c) c.text = msg.out;
+  }
+
+  function refresh(agentId) {
+    const c = caches.get(agentId);
+    if (!c || c.busy) return;
+    c.busy = true;
+    call('promptText', { agentId })
+      .then((msg) => { if (caches.get(agentId) === c) c.text = msg.out || ''; })
+      .catch((err) => log('prompt refresh failed: ' + (err && err.message ? err.message : String(err))))
+      .finally(() => { c.busy = false; });
+  }
+
+  return {
+    caches,
+    call,
+    putText,
+    refresh,
+    dispose() {
+      const w = worker;
+      worker = null;
+      failAll(new Error('task worker disposed'));
+      return w ? w.terminate() : Promise.resolve();
+    },
+  };
+}
+
+export function apply(ctx, config) {
+  const cfg = { ...DEFAULT_CONFIG, ...(config || {}) };
+  const log = (msg) => {
+    try { ctx.logger?.info?.(`[task-memory] ${msg}`); } catch { /* ignore */ }
+  };
+  const runtime = createTaskWorker(cfg, log);
+
+  for (const def of buildTools(cfg, log)) {
+    const wrapped = {
+      ...def,
+      async execute(args, exec) {
+        const agentId = String((exec && exec.agent && exec.agent.id) || '');
+        const msg = await runtime.call('tool', { name: def.name, args: args || {}, agentId });
+        runtime.putText(agentId, msg);
+        return msg.result;
+      },
+    };
+    ctx.effect(() => ctx.tools.register(wrapped), `dsh-task-memory: ${def.name}`);
+  }
+
+  ctx.effect(() => ctx.on('tools/pre-execute', async (exec, next) => {
+    const agentId = String((exec && exec.agent && exec.agent.id) || '');
+    const toolName = String((exec && exec.name) || '');
+    try {
+      const msg = await runtime.call('preExecute', {
+        agentId,
+        exec: { agent: { id: agentId }, name: toolName, arguments: exec && exec.arguments },
+      });
+      runtime.putText(agentId, msg);
+      if (msg.result && msg.result.__taskMemoryNext === true) return next();
+      return msg.result;
+    } catch (err) {
+      log('pre-execute worker error (fail-open): ' + (err && err.message ? err.message : String(err)));
+      return next();
+    }
+  }), 'dsh-task-memory: gate + raw log');
+
+  ctx.effect(() => ctx.on('agent/created', (payload) => {
+    try {
+      const agent = payload && payload.agent;
+      if (!agent || !agent.id) return;
+      const agentId = String(agent.id);
+      const sp = agent.ctx && typeof agent.ctx.get === 'function' ? agent.ctx.get('systemPrompt') : undefined;
+      if (!sp || typeof sp.context !== 'function') return;
+      const cache = { text: '', busy: false };
+      runtime.caches.set(agentId, cache);
+      runtime.call('agentCreated', { agentId })
+        .then((msg) => { if (runtime.caches.get(agentId) === cache) cache.text = msg.out || ''; })
+        .catch((err) => log('agent register failed: ' + (err && err.message ? err.message : String(err))));
+      const dispose = sp.context({
+        name: 'task-memory',
+        order: 900,
+        // systemPrompt.context 契约要求同步：只返回内存缓存，绝不读盘。
+        text: () => {
+          runtime.refresh(agentId);
+          return cache.text;
+        },
+      });
+      if (typeof dispose === 'function') ctx.effect?.(() => dispose, 'dsh-task-memory: context');
+    } catch (err) {
+      log('context register failed: ' + (err && err.message ? err.message : String(err)));
+    }
+  }), 'dsh-task-memory: agent context');
+
+  ctx.effect(() => () => runtime.dispose(), 'dsh-task-memory: blocking io worker');
 }
