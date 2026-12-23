@@ -38,6 +38,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { Worker } from 'node:worker_threads';
 
 export const name = '@local/dsh-memory-policy';
 export const inject = { tools: { required: true } };
@@ -320,7 +321,7 @@ export function loadBody(id) {
 
 function textOf(v) { return [{ type: 'text', text: v && v.text ? v.text : JSON.stringify(v) }]; }
 
-export function apply(ctx, config) {
+export function applyLegacy(ctx, config) {
   const cfg = { ...DEFAULT_CONFIG, ...(config || {}) };
   const log = (m) => { try { ctx.logger?.info?.(`[memory-policy] ${m}`); } catch { /* ignore */ } };
   ensureDirs();
@@ -403,4 +404,73 @@ export function apply(ctx, config) {
     ctx.effect(() => ctx.tools.register(def), `dsh-memory-policy: ${def.name}`);
   }
   log('tools registered: memory_status, memory_query, memory_recall');
+}
+
+/**
+ * 事件循环修复（2026-12-23）：墓碑/块全文件读写与逐字符 token 估算全部放入
+ * 持久 worker。主线程只保存工具描述并 await RPC，不再同步读盘或整文件重写。
+ */
+function createPolicyWorker(config) {
+  let worker = null;
+  let seq = 0;
+  const pending = new Map();
+  const failAll = (err) => {
+    const error = err instanceof Error ? err : new Error(String(err || 'memory-policy worker stopped'));
+    for (const p of pending.values()) p.reject(error);
+    pending.clear();
+  };
+  function ensure() {
+    if (worker) return worker;
+    worker = new Worker(new URL('./lib/policy-worker.js', import.meta.url), {
+      workerData: { config: config || {} },
+    });
+    worker.on('message', (msg) => {
+      const p = pending.get(msg && msg.id);
+      if (!p) return;
+      pending.delete(msg.id);
+      if (msg.error) p.reject(new Error(msg.error));
+      else p.resolve(msg.result);
+    });
+    worker.on('error', (err) => { failAll(err); worker = null; });
+    worker.on('exit', (code) => { failAll(new Error(`memory-policy worker exited ${code}`)); worker = null; });
+    return worker;
+  }
+  return {
+    call(name, args, exec) {
+      const target = ensure();
+      const id = ++seq;
+      return new Promise((resolve, reject) => {
+        pending.set(id, { resolve, reject });
+        try { target.postMessage({ id, name, args, agentId: String(exec?.agent?.id || '') }); }
+        catch (err) { pending.delete(id); reject(err); }
+      });
+    },
+    dispose() {
+      const w = worker;
+      worker = null;
+      failAll(new Error('memory-policy worker disposed'));
+      return w ? w.terminate() : Promise.resolve();
+    },
+  };
+}
+
+export function apply(ctx, config) {
+  // 仅在主线程收集工具描述；旧实现里的同步建目录只发生这一次。execute 被下面替换。
+  const defs = [];
+  applyLegacy({
+    tools: { register(def) { defs.push(def); return () => {}; } },
+    effect(fn) { return fn(); },
+    logger: { info() {} },
+  }, config);
+  const runtime = createPolicyWorker(config);
+  for (const def of defs) {
+    const wrapped = {
+      ...def,
+      async execute(args, exec) {
+        return runtime.call(def.name, args || {}, exec);
+      },
+    };
+    ctx.effect(() => ctx.tools.register(wrapped), `dsh-memory-policy: ${def.name}`);
+  }
+  ctx.effect(() => () => runtime.dispose(), 'dsh-memory-policy: blocking io worker');
 }
