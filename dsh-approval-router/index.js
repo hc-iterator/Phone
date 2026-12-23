@@ -166,8 +166,8 @@ export function apply(ctx, config = {}) {
           agent.followup({ id: `m_${id}_${sid}`, role: 'user', content: [{ type: 'text', text: msg }], source: { kind: 'agent-message', form: 'relay', senderSessionId: requester } });
         }
       };
+      // 2026-12-23 用户令：审批通知不逐条转给 PM——只推给审批员；PM 改按需查 approval_list。
       push(approver);
-      push(manager);
     } catch (err) { log(`转发失败 ${id}: ${err && err.message}`); }
 
     const decision = await waitDecision(id, rec, started);
@@ -238,6 +238,43 @@ export function apply(ctx, config = {}) {
   ctx.effect(() => ctx.tools.register(decide), 'dsh-approval-router: approval_decide');
   ctx.effect(() => ctx.tools.register(veto), 'dsh-approval-router: approval_veto');
   ctx.effect(() => ctx.tools.register(defPendingList), 'dsh-approval-router: approval_pending');
+
+  // 2026-12-23 用户令：给 PM/审批员一个按需查询接口（不再逐条推送），懒加载归于 approval_ 组。
+  const defList = {
+    name: 'approval_list',
+    description: '按需查询审批记录：当前待批 + 最近落定的历史（status 可过滤、limit 限制条数）。项目管理员/审批员可用；只读，不逐条推送。',
+    parameters: {
+      type: 'object', additionalProperties: false,
+      properties: {
+        status: { type: 'string', description: '可选：forwarded / allowed-once / rejected / vetoed / timeout' },
+        limit: { type: 'number', description: '最多返回条数（默认 30，最大 200）' },
+      },
+    },
+    output: { schema: { type: 'object', additionalProperties: true }, render: (_a, v) => [{ type: 'text', text: String(v?.text ?? '') }] },
+    async execute(args, exec) {
+      const actor = String((exec && exec.agent && exec.agent.id) || '');
+      const who = identityOf(actor);
+      const isApprover = actor && (actor === approver || who === 'approver');
+      if (who !== 'manager' && !isApprover) return { ok: false, text: '无权限：只有项目管理员/审批员能查审批记录' };
+      const limit = Math.max(1, Math.min(200, Math.floor(Number(args?.limit) || 30)));
+      const want = String(args?.status || '').toLowerCase().trim();
+      const pend = [...pending.entries()].map(([pid, p]) => ({
+        id: pid, requester: p.rec.requester, identity: p.rec.identity,
+        tool: p.rec.tool, target: p.rec.target, outcome: 'pending', waitedMs: Date.now() - p.startedAt,
+      }));
+      let recent = [];
+      try {
+        const rows = fs.readFileSync(AUDIT, 'utf8').split('\n').filter(Boolean)
+          .map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean).reverse();
+        recent = rows.filter((r) => !want || String(r.outcome || '') === want).slice(0, limit);
+      } catch { /* 没有历史文件就是空 */ }
+      return {
+        ok: true, pending: pend, recent,
+        text: `待批 ${pend.length} 条；最近落定 ${recent.length} 条（按 ${want || '全部'} 过滤，limit=${limit}）`,
+      };
+    },
+  };
+  ctx.effect(() => ctx.tools.register(defList), 'dsh-approval-router: approval_list');
 }
 
 export const _test = { extractQuote, verifyQuote, identityOf };

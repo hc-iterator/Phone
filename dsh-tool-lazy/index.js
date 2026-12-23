@@ -58,6 +58,7 @@ const GROUPS = {
   admin: { prefix: 'pm_', label: '管理员：任命、撤销、查询' },
   ws: { prefix: 'ws_', label: '工作状态：模式与角色' },
   gate: { prefix: 'gate_', label: '危险操作闸门：申请、决定、状态' },
+  approval: { prefix: 'approval_', label: '审批：待批/记录查询、裁决、否决（按需加载）' },
   wechat: { names: ['notify_wechat', 'send_to_wechat', 'session_control', 'model_control'], label: '微信与渠道：推送、发文件、切会话、换模型' },
 };
 const GROUP_KEYS = Object.keys(GROUPS);
