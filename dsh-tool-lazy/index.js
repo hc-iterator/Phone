@@ -109,8 +109,11 @@ function applyRestriction(ctx, agent) {
     deny.push(...namesOfGroup(names, key));
   }
   const uniq = [...new Set(deny)];
+  // 2026-12-23 修：restrict() 必须走 agent 的 scoped 上下文（agent.ctx.tools），用插件 ctx 会被版本拒绝。
   try {
-    return { ok: true, deny: uniq, disposer: ctx.tools.restrict(uniq.length === 0 ? {} : { deny: uniq }) };
+    if (uniq.length === 0) return { ok: true, deny: [], disposer: () => {} };
+    const scoped = agent && agent.ctx && agent.ctx.tools ? agent.ctx.tools : ctx.tools;
+    return { ok: true, deny: uniq, disposer: scoped.restrict({ deny: uniq }) };
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : String(error) };
   }
