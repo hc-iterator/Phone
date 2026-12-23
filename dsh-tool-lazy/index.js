@@ -81,6 +81,14 @@ function human(ms) {
 function visibleNames(ctx, agent) {
   try { return ctx.tools.schemas(agent).map((t) => t.name); } catch { return []; }
 }
+/** 2026-12-23 修：schemas() 不含已被 restrict 隐藏的工具；加载/计数要按“注册过的全部名字”。 */
+function allNames(ctx, agent) {
+  try {
+    const r = ctx.tools.names ? ctx.tools.names(agent) : undefined;
+    if (r && r.known) return [...r.known];
+  } catch { /* 退回可见列表 */ }
+  return visibleNames(ctx, agent);
+}
 
 function namesOfGroup(names, key) {
   const g = GROUPS[key];
@@ -155,7 +163,7 @@ export async function apply(ctx, rawConfig) {
         const agent = exec?.agent;
         if (!agent) return { ok: false, text: '拿不到 agent，无法读取作用域工具' };
         const s = stateOf(agent);
-        const names = visibleNames(ctx, agent);
+        const names = allNames(ctx, agent);
         const lines = CATALOG_KEYS.map((key) => {
           const total = namesOfGroup(names, key).length;
           const status = s.loaded.has(key) ? '已加载' : '未加载';
@@ -173,7 +181,7 @@ export async function apply(ctx, rawConfig) {
         if (!GROUP_KEYS.includes(key)) return { ok: false, text: '未知组：' + key };
         const s = stateOf(agent);
         if (s.loaded.has(key)) { s.loaded.get(key).lastUsedAt = Date.now(); return { ok: true, text: '组 ' + key + ' 已经是加载状态' }; }
-        const targets = namesOfGroup(visibleNames(ctx, agent), key);
+        const targets = namesOfGroup(allNames(ctx, agent), key);
         if (targets.length === 0) return { ok: false, text: '组 ' + key + ' 当前没有工具（REA 未安装或该组工具未注册）' };
         s.loaded.set(key, { at: Date.now(), lastUsedAt: Date.now(), disposers: [] });
         try {
