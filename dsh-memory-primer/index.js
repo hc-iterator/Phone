@@ -23,6 +23,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
+import { Worker } from 'node:worker_threads';
 
 export const name = '@local/dsh-memory-primer';
 export const inject = { systemPrompt: { required: true } };
@@ -197,13 +198,20 @@ export function collectPrimer({ home = dshHome(), opts = {} } = {}) {
 export function sourceSignature(home = dshHome()) {
   const s = sourcesOf(home);
   const parts = [];
-  for (const f of [s.projectDb, s.taskIndex]) {
+  for (const f of [s.projectDb, s.projectDb + '-wal', s.projectDb + '-shm', s.taskIndex]) {
     try { const st = fs.statSync(f); parts.push(`${path.basename(f)}:${st.mtimeMs}:${st.size}`); }
     catch { parts.push(`${path.basename(f)}:missing`); }
   }
   try {
     const files = fs.readdirSync(s.tasksDir).sort();
-    parts.push(`tasks:${files.length}:${files.join('|').length}`);
+    const taskParts = [];
+    for (const name of files) {
+      try {
+        const st = fs.statSync(path.join(s.tasksDir, name));
+        taskParts.push(`${name}:${st.mtimeMs}:${st.size}`);
+      } catch { taskParts.push(`${name}:missing`); }
+    }
+    parts.push(`tasks:${taskParts.join('|')}`);
   } catch { parts.push('tasks:missing'); }
   return parts.join('|');
 }
@@ -213,7 +221,7 @@ export function primerText(result) {
   return `## 记忆底稿（自动汇总·只读）\n${result.body}`;
 }
 
-export function apply(ctx, config = {}) {
+export function applyLegacy(ctx, config = {}) {
   const opts = {
     home: dshHome(),
     maxChars: Number(config.maxChars) > 0 ? Number(config.maxChars) : DEFAULTS.maxChars,
@@ -268,3 +276,117 @@ export function apply(ctx, config = {}) {
 }
 
 export const _internals = { collectPrimer, composePrimer, readEventSources, readTaskMemory, sourceSignature, capText, primerText };
+
+/**
+ * 事件循环修复（2026-12-23）：SQLite 查询、任务卡逐文件读、指纹 stat/readdir
+ * 全部放入持久 worker。主线程只在 worker 返回时替换整份快照；系统提示的
+ * text() 永远只读内存，最多异步发一个 check 请求，不做任何文件系统调用。
+ */
+function createPrimerWorker(home, opts) {
+  let worker = null;
+  let seq = 0;
+  const pending = new Map();
+
+  const failAll = (err) => {
+    const error = err instanceof Error ? err : new Error(String(err || 'primer worker stopped'));
+    for (const p of pending.values()) p.reject(error);
+    pending.clear();
+  };
+
+  function ensure() {
+    if (worker) return worker;
+    worker = new Worker(new URL('./lib/primer-worker.js', import.meta.url), {
+      workerData: { home, opts },
+    });
+    worker.on('message', (msg) => {
+      const p = pending.get(msg && msg.id);
+      if (!p) return;
+      pending.delete(msg.id);
+      if (msg.error) p.reject(new Error(msg.error));
+      else p.resolve(msg.snapshot);
+    });
+    worker.on('error', (err) => { failAll(err); worker = null; });
+    worker.on('exit', (code) => { failAll(new Error(`primer worker exited ${code}`)); worker = null; });
+    // 未卸载的测试进程也能自然退出；DSH 宿主有其他活动句柄，worker 照常服务。
+    worker.unref();
+    return worker;
+  }
+
+  return {
+    call(op) {
+      const target = ensure();
+      const id = ++seq;
+      return new Promise((resolve, reject) => {
+        pending.set(id, { resolve, reject });
+        try { target.postMessage({ id, op }); }
+        catch (err) { pending.delete(id); reject(err); }
+      });
+    },
+    dispose() {
+      const w = worker;
+      worker = null;
+      failAll(new Error('primer worker disposed'));
+      return w ? w.terminate() : Promise.resolve();
+    },
+  };
+}
+
+export function apply(ctx, config = {}) {
+  const opts = {
+    home: dshHome(),
+    maxChars: Number(config.maxChars) > 0 ? Number(config.maxChars) : DEFAULTS.maxChars,
+    events: Number(config.events) || DEFAULTS.events,
+    incidents: Number(config.incidents) || DEFAULTS.incidents,
+    facts: Number(config.facts) || DEFAULTS.facts,
+    cards: Number(config.cards) || DEFAULTS.cards,
+    tombstones: Number(config.tombstones) || DEFAULTS.tombstones,
+    refreshMs: Number(config.refreshMs) > 0 ? Number(config.refreshMs) : DEFAULTS.refreshMs,
+  };
+  const cache = { body: '', signature: '', at: 0, counts: null, chars: 0, truncated: false, errors: [] };
+  const runtime = createPrimerWorker(opts.home, opts);
+  let disposed = false;
+  let inFlight = false;
+  let again = false;
+
+  async function check(force = false) {
+    if (disposed) return;
+    if (inFlight) { again = true; return; }
+    inFlight = true;
+    try {
+      const snap = await runtime.call(force ? 'refresh' : 'check');
+      if (disposed || !snap) return;
+      cache.body = snap.body;
+      cache.signature = snap.signature;
+      cache.at = Date.now();
+      cache.counts = snap.counts;
+      cache.chars = snap.chars;
+      cache.truncated = snap.truncated;
+      cache.errors = snap.errors;
+    } catch { /* 刷新失败保留旧快照，与旧实现一致 */ }
+    finally {
+      inFlight = false;
+      if (again && !disposed) { again = false; void check(false); }
+    }
+  }
+
+  void check(true);
+  const timer = setInterval(() => { void check(false); }, opts.refreshMs);
+  if (typeof timer.unref === 'function') timer.unref();
+  ctx.effect(() => () => {
+    disposed = true;
+    clearInterval(timer);
+    return runtime.dispose();
+  }, 'dsh-memory-primer: blocking io worker');
+
+  ctx.effect(() => ctx.systemPrompt.context({
+    name: config.contextName ? String(config.contextName) : DEFAULTS.contextName,
+    order: Number.isFinite(Number(config.order)) ? Number(config.order) : DEFAULTS.order,
+    // 同步契约：只返回内存里的字符串；文件检查已异步交给 worker。
+    text: () => {
+      void check(false);
+      return primerText(cache);
+    },
+  }), 'dsh-memory-primer: context');
+
+  return { opts, refresh: check, cache };
+}

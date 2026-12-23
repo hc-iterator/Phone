@@ -27,6 +27,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { Worker } from 'node:worker_threads';
 
 const KINDS = ['decision', 'milestone', 'incident', 'preference', 'todo'];
 const KIND_LABEL = {
@@ -722,10 +723,74 @@ function buildToolDefinitions() {
 
 export const inject = ['tools'];
 
-export async function apply(ctx) {
+export async function applyLegacy(ctx) {
   for (const definition of buildToolDefinitions()) {
     ctx.effect(() => ctx.tools.register(definition), `dsh-memdb: ${definition.name}`);
   }
+}
+
+/**
+ * 事件循环修复：DatabaseSync、busy_timeout=8000 的锁等待和所有读写都不再
+ * 跑在 DSH 主线程，而是由一个持久 worker 独占该 SQLite 连接。主线程的工具
+ * handler 只 await 消息结果。worker 内复用 applyLegacy 的同一套业务定义。
+ */
+function createMemdbWorker() {
+  let worker = null;
+  let seq = 0;
+  const pending = new Map();
+
+  const failAll = (err) => {
+    const error = err instanceof Error ? err : new Error(String(err || 'memdb worker stopped'));
+    for (const p of pending.values()) p.reject(error);
+    pending.clear();
+  };
+
+  function ensure() {
+    if (worker) return worker;
+    worker = new Worker(new URL('./lib/memdb-worker.js', import.meta.url));
+    worker.on('message', (msg) => {
+      const p = pending.get(msg && msg.id);
+      if (!p) return;
+      pending.delete(msg.id);
+      if (msg.error) p.reject(new Error(msg.error));
+      else p.resolve(msg.result);
+    });
+    worker.on('error', (err) => { failAll(err); worker = null; });
+    worker.on('exit', (code) => { failAll(new Error(`memdb worker exited ${code}`)); worker = null; });
+    return worker;
+  }
+
+  return {
+    call(name, args, sessionId) {
+      const target = ensure();
+      const id = ++seq;
+      return new Promise((resolve, reject) => {
+        pending.set(id, { resolve, reject });
+        try { target.postMessage({ id, name, args, sessionId }); }
+        catch (err) { pending.delete(id); reject(err); }
+      });
+    },
+    dispose() {
+      const w = worker;
+      worker = null;
+      failAll(new Error('memdb worker disposed'));
+      return w ? w.terminate() : Promise.resolve();
+    },
+  };
+}
+
+export function apply(ctx) {
+  const runtime = createMemdbWorker();
+  for (const definition of buildToolDefinitions()) {
+    const wrapped = {
+      ...definition,
+      async execute(args, exec) {
+        return runtime.call(definition.name, args || {}, String(exec?.agent?.id ?? ''));
+      },
+    };
+    ctx.effect(() => ctx.tools.register(wrapped), `dsh-memdb: ${definition.name}`);
+  }
+  ctx.effect(() => () => runtime.dispose(), 'dsh-memdb: blocking sqlite worker');
 }
 
 // ── CLI：node index.js --event '<json>' | --timeline | --who | --set-profile <text> ─

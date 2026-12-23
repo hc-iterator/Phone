@@ -17,6 +17,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
 import { zstdDecompressSync } from 'node:zlib'
+import { Worker } from 'node:worker_threads'
 
 const DSH_HOME = process.env.DSH_HOME || path.join(process.env.USERPROFILE || '.', '.dsh')
 const WORK_DIR = path.join(DSH_HOME, 'user-quote')
@@ -166,7 +167,7 @@ export const inject = ['tools']
 // 测试用导出（selftest.mjs 直接调用，不走 ctx）
 export { findSessionFile, readUserMessages, issueToken, lookupToken, PREVIEW_CHARS }
 
-export function apply(ctx) {
+export function applyLegacy(ctx) {
   log('apply: user-quote 启动')
 
   const defAsk = {
@@ -327,4 +328,108 @@ export function apply(ctx) {
     ctx.effect(() => ctx.tools.register(def), `dsh-user-quote: ${def.name}`)
   }
   log('apply: tools registered = quote_ask,quote_confirm,quote_verify')
+}
+
+/**
+ * 持久 worker RPC。会话日志扫描、整包 zstd 解压、JSON 解析、排序和
+ * tokens/pending 文件读写全部在 worker 线程；主线程只等 Promise。
+ * worker 的消息处理本身是串行的，所以并发工具调用不会互相踩 tokens.json。
+ */
+function createQuoteWorker() {
+  let worker = null
+  let seq = 0
+  const pending = new Map()
+
+  const failAll = (err) => {
+    const error = err instanceof Error ? err : new Error(String(err || 'quote worker stopped'))
+    for (const p of pending.values()) p.reject(error)
+    pending.clear()
+  }
+
+  function ensure() {
+    if (worker) return worker
+    worker = new Worker(new URL('./lib/worker.js', import.meta.url))
+    worker.on('message', (msg) => {
+      const p = pending.get(msg && msg.id)
+      if (!p) return
+      pending.delete(msg.id)
+      if (msg.error) p.reject(new Error(msg.error))
+      else p.resolve(msg.result)
+    })
+    worker.on('error', (err) => { failAll(err); worker = null })
+    worker.on('exit', (code) => {
+      failAll(new Error(`quote worker exited ${code}`))
+      worker = null
+    })
+    return worker
+  }
+
+  return {
+    call(op, args, actor) {
+      const target = ensure()
+      const id = ++seq
+      return new Promise((resolve, reject) => {
+        pending.set(id, { resolve, reject })
+        try { target.postMessage({ id, op, args, actor }) }
+        catch (err) { pending.delete(id); reject(err) }
+      })
+    },
+    dispose() {
+      const w = worker
+      worker = null
+      failAll(new Error('quote worker disposed'))
+      return w ? w.terminate() : Promise.resolve()
+    },
+  }
+}
+
+export function apply(ctx) {
+  const runtime = createQuoteWorker()
+  const defs = [
+    {
+      name: 'quote_ask',
+      description: '用户语言库：只问“你要倒数第几句用户消息”，库自己去日志取原文，回前 20 个字供确认。不接受任何转述文本。',
+      parameters: {
+        type: 'object', additionalProperties: false,
+        properties: {
+          nthFromEnd: { type: 'number', description: '倒数第几句真人用户消息（1 = 最新一条）。与 startsWith 二选一。' },
+          startsWith: { type: 'string', description: '可选：按开头文字定位（从最新往旧找第一条开头匹配的真人消息），省得数第几句。' },
+          sessionId: { type: 'string', description: '可选：取哪个会话的证据；省略 = 当前会话。' },
+        },
+        required: [],
+      },
+      output: OUTPUT(),
+      async execute(args, exec) { return runtime.call('ask', args || {}, String((exec?.agent?.id) || '')) },
+    },
+    {
+      name: 'quote_confirm',
+      description: '确认“倒数第几句”的位置正确后，领取一个两位十六进制的短 token（按时间循环，旧 token 会被覆盖）。',
+      parameters: {
+        type: 'object', additionalProperties: false,
+        properties: { confirmId: { type: 'string', description: 'quote_ask 返回的确认号。' } },
+        required: ['confirmId'],
+      },
+      output: OUTPUT(),
+      async execute(args) { return runtime.call('confirm', args || {}, '') },
+    },
+    {
+      name: 'quote_verify',
+      description: '用 token 查证：这条用户消息是不是真的存在。库会重新读会话日志复核，而不是信 token 本身。',
+      parameters: {
+        type: 'object', additionalProperties: false,
+        properties: {
+          token: { type: 'string', description: 'quote_confirm 发出的 token。' },
+          full: { type: 'boolean', description: '要全文时才传 true。默认只回指纹（前 40 字 + 后 40 字 + 总字数 + 全文哈希），避免把用户原话整段外流。' },
+        },
+        required: ['token'],
+      },
+      output: OUTPUT(),
+      async execute(args) { return runtime.call('verify', args || {}, '') },
+    },
+  ]
+  for (const def of defs) {
+    ctx.effect(() => ctx.tools.register(def), `dsh-user-quote: ${def.name}`)
+  }
+  ctx.effect(() => () => runtime.dispose(), 'dsh-user-quote: blocking io worker')
+  void runtime.call('boot', {}, '').catch(() => {})
 }
