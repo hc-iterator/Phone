@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Mobile photo upload",
+    "description": "Adds a Send photo button to the composer toolbar on phones, opens the photo picker, and reuses DSH's existing draft attachment and image upload flow. Nothing is shown on desktop."
+  }
+}

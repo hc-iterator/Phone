@@ -1,0 +1,3 @@
+- insert:
+    - id: mobile-photo
+      name: '@local/dsh-mobile-photo'
