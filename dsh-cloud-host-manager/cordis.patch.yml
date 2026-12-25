@@ -1,0 +1,4 @@
+- insert:
+    - id: dsh-cloud-host-manager
+      name: '@local/dsh-cloud-host-manager'
+      config: {}

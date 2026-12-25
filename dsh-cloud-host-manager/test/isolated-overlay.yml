@@ -1,0 +1,12 @@
+# Isolated smoke overlay: points directly at the workspace module, never at
+# the 3080 profile or the trust-area copy.
+- insert:
+    - id: dsh-cloud-host-manager-smoke
+      name: 'C:/Users/Chen/Desktop/Pico/PicoPhone/_agents/cloud-host-manager/index.js'
+      config:
+        apiBase: 'http://127.0.0.1:19099'
+        teamId: 'team-smoke'
+        hostId: 'host-smoke'
+        terminalOpenDelayMs: 0
+        terminalEchoDelayMs: 0
+        smokeAnnounce: true

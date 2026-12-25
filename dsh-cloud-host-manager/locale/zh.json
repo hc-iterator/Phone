@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "云主机管理",
+    "description": "从本地 DSH 管理 ClawsGO 云主机及其上的 DSH：查状态、连接、重建、运行 up.sh、按需取门禁码。",
+    "detail": "docs/DETAIL.md"
+  }
+}

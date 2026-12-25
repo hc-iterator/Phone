@@ -1,0 +1,3 @@
+.isolated/
+test/.tmp-*
+__pycache__/

@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Cloud host manager",
+    "description": "Manage the ClawsGO cloud host and its DSH from local DSH: status, connect, rebuild, up.sh, and door entry.",
+    "detail": "docs/DETAIL.md"
+  }
+}
