@@ -2247,7 +2247,7 @@ async function opBuild(cfg, args = {}, ctx = {}) {
     //    外层 BUILD_EXIT 还被 ninja 的 "no work to do" 洗成 0 ⇒ 假成功（项目自己的老坑）。
     //    增量时又可能侥幸通过 ⇒ 表现为"有时崩有时过"，比稳定失败更坏。证据：台架接口沙箱化说明.md §三.9 与外部复核。
     const fpBefore = fingerprintBuildTree(cfg, cwd);
-    const res = await runProjectScript(cfg, script, [], { cwd, timeoutMs });
+    const res = await runProjectScript(cfg, script, ['-Repo', cwd], { cwd, timeoutMs });
     const fpAfter = fingerprintBuildTree(cfg, cwd);
     const tainted = JSON.stringify(fpBefore) !== JSON.stringify(fpAfter);
     const logPath = path.join(cwd, 'debug_logs', 'build_log.txt');
@@ -2275,7 +2275,7 @@ async function opBuild(cfg, args = {}, ctx = {}) {
   }
 
   const buildSub = String(args.buildSub ?? 'build');
-  const scriptArgs = [target, '-BuildSub', buildSub];
+  const scriptArgs = ['-Repo', cwd, target, '-BuildSub', buildSub];
   if (args.noUf2 === true) scriptArgs.push('-NoUf2');
   if (Array.isArray(args.cacheArgs) && args.cacheArgs.length > 0) {
     scriptArgs.push('-CacheArgs', ...args.cacheArgs.map((s) => String(s)));
