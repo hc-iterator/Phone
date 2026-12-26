@@ -139,6 +139,12 @@ if (Test-Path "$buildDir\CMakeCache.txt") {
     Write-Host "（检测到旧缓存，已自动清理 $buildDir）" -ForegroundColor DarkGray
 }
 
+# 2026-12-26: 旧缓存清理会把上面建的 .tmp 一起删掉，所以这里再建一次
+$picoTmp = Join-Path (Join-Path (Get-Location).Path $buildDir) '.tmp'
+New-Item -ItemType Directory -Force -Path $picoTmp | Out-Null
+$env:TMP = $picoTmp
+$env:TEMP = $picoTmp
+
 $env:PICO_SDK_PATH = $sdk
 $env:PICO_TOOLCHAIN_PATH = $tc
 $env:PATH = "$tc\bin;$env:PATH"
