@@ -16,7 +16,7 @@ fs.mkdirSync(path.join(CODE, 'sub'), { recursive: true });
 fs.writeFileSync(path.join(CODE, 'sub', 'b.txt'), 'b1', 'utf8');
 
 // ① init
-const i1 = W.init({ home: HOME, name: 'ws-a', codeDir: CODE });
+const i1 = await W.init({ home: HOME, name: 'ws-a', codeDir: CODE });
 check('① init 成功', i1.ok === true, JSON.stringify(i1));
 check('① workspaceid 是 4 位 hex', W.WORKSPACE_ID_RE.test(i1.workspaceid), i1.workspaceid);
 check('① 落在 workspaces/<id> 下', i1.path.includes(path.join('dsh-task-manage', 'workspaces')), i1.path);
@@ -24,21 +24,21 @@ check('① 代码被复制/克隆过来', fs.readFileSync(path.join(i1.codePath,
 check('① 记录了模式（clone 或 mirror）', ['clone', 'mirror'].includes(i1.mode), i1.mode);
 
 // ② 重名拒
-const i2 = W.init({ home: HOME, name: 'ws-a', codeDir: CODE });
+const i2 = await W.init({ home: HOME, name: 'ws-a', codeDir: CODE });
 check('② 重名被拒', i2.ok === false && i2.code === 'name_taken', JSON.stringify(i2));
 
 // ③ 非法名字拒
-const i3 = W.init({ home: HOME, name: '../evil', codeDir: CODE });
+const i3 = await W.init({ home: HOME, name: '../evil', codeDir: CODE });
 check('③ 越界名字被拒', i3.ok === false && i3.code === 'bad_name', JSON.stringify(i3));
 
 // ④ 第二个工作区 id 不同
-const i4 = W.init({ home: HOME, name: 'ws-b', codeDir: CODE });
+const i4 = await W.init({ home: HOME, name: 'ws-b', codeDir: CODE });
 check('④ 第二份 id 不同', i4.ok === true && i4.workspaceid !== i1.workspaceid, `${i1.workspaceid} / ${i4.workspaceid}`);
 
 // ⑤ clean：丢掉工作区改动，用 /code 覆盖
 fs.writeFileSync(path.join(i1.codePath, 'a.txt'), '工作区改过了', 'utf8');
 fs.writeFileSync(path.join(i1.codePath, 'extra.txt'), '临时文件', 'utf8');
-const c1 = W.clean({ home: HOME, name: 'ws-a' });
+const c1 = await W.clean({ home: HOME, name: 'ws-a' });
 check('⑤ clean 成功', c1.ok === true, JSON.stringify(c1));
 check('⑤ 改动被覆盖回源内容', fs.readFileSync(path.join(i1.codePath, 'a.txt'), 'utf8') === 'v1');
 check('⑤ 多出来的文件被清掉', fs.existsSync(path.join(i1.codePath, 'extra.txt')) === false);
@@ -54,20 +54,20 @@ check('⑥ time 过滤（未来）⇒ 0 条', f3.total === 0);
 
 // ⑦ push：工作区内容同步回 /code
 fs.writeFileSync(path.join(i1.codePath, 'new.txt'), '工作区新增', 'utf8');
-const p1 = W.push({ home: HOME, id: i1.workspaceid });
+const p1 = await W.push({ home: HOME, id: i1.workspaceid });
 check('⑦ push 成功', p1.ok === true, JSON.stringify(p1));
 check('⑦ /code 收到了新文件', fs.existsSync(path.join(CODE, 'new.txt')));
 
 // ⑧ delete
-const d1 = W.remove({ home: HOME, name: 'ws-b' });
+const d1 = await W.remove({ home: HOME, name: 'ws-b' });
 check('⑧ 删除成功', d1.ok === true && d1.workspaceid === i4.workspaceid, JSON.stringify(d1));
 check('⑧ 目录真的没了', fs.existsSync(i4.path) === false);
 check('⑧ 注册表里也没了', W.find({ home: HOME, name: 'ws-b' }).total === 0);
 
 // ⑨ 找不到的统一报错
-check('⑨ clean 未知 ⇒ not_found', W.clean({ home: HOME, name: 'nope' }).code === 'not_found');
-check('⑨ push 未知 ⇒ not_found', W.push({ home: HOME, name: 'nope' }).code === 'not_found');
-check('⑨ delete 未知 ⇒ not_found', W.remove({ home: HOME, name: 'nope' }).code === 'not_found');
+check('⑨ clean 未知 ⇒ not_found', (await W.clean({ home: HOME, name: 'nope' })).code === 'not_found');
+check('⑨ push 未知 ⇒ not_found', (await W.push({ home: HOME, name: 'nope' })).code === 'not_found');
+check('⑨ delete 未知 ⇒ not_found', (await W.remove({ home: HOME, name: 'nope' })).code === 'not_found');
 
 // ⑩ 注册表落盘且结构正确
 const reg = JSON.parse(fs.readFileSync(path.join(HOME, 'dsh-task-manage', 'workspaces.json'), 'utf8'));

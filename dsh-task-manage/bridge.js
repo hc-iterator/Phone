@@ -18,9 +18,9 @@
  */
 import path from 'node:path';
 import os from 'node:os';
-import fs from 'node:fs';
-import { zstdDecompressSync } from 'node:zlib';
-import * as store from './lib/store.js';
+import fsp from 'node:fs/promises';
+import { zstdDecompress } from 'node:zlib';
+import { promisify } from 'node:util';
 import { buildTree, defaultExpanded } from './lib/tree.js';
 
 export const name = '@local/dsh-task-manage/bridge';
@@ -53,79 +53,132 @@ function jsonReply(res, code, value) {
 /* ── 会话标题：agents 未必带标题，得从会话日志里取 ───────────────────── */
 
 const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
-/** file -> { mtimeMs, size, title }：标题几乎不变，按 (mtime,size) 缓存即可。 */
+const zstdDecompressAsync = promisify(zstdDecompress);
+/** `${home}|${sessionId}` -> { title, expiresAt }：标题极少变，短 TTL 缓存避免每个轮询都读盘。 */
 const titleCache = new Map();
+/** `${home}|${sessionId}` -> 日志路径：工作区目录不常变，找到一次就记住。 */
+const fileCache = new Map();
+const TITLE_TTL_MS = 30_000;
+/** 兜底读日志时最多只看尾部 512 KiB（异步读），绝不整读 50 MB 级日志。 */
+const TAIL_BYTES = 512 * 1024;
 
 /** 找某个会话的日志文件（工作区目录名不可枚举，只能遍历）。 */
-function findSessionLog(home, sessionId) {
+async function findSessionLog(home, sessionId) {
+  const key = `${home}|${sessionId}`;
+  const remembered = fileCache.get(key);
+  if (remembered) {
+    try { await fsp.access(remembered); return remembered; } catch { fileCache.delete(key); }
+  }
   const root = path.join(home, 'sessions');
   const bare = String(sessionId).replace(/^session-/, '');
   let workspaces = [];
-  try { workspaces = fs.readdirSync(root, { withFileTypes: true }); } catch { return null; }
+  try { workspaces = await fsp.readdir(root, { withFileTypes: true }); } catch { return null; }
   for (const ws of workspaces) {
     if (!ws.isDirectory()) continue;
     const file = path.join(root, ws.name, `session-${bare}`, 'session.v4.jsonl.zstd');
-    if (fs.existsSync(file)) return file;
+    try {
+      if ((await fsp.stat(file)).isFile()) { fileCache.set(key, file); return file; }
+    } catch { /* 换下一个工作区 */ }
   }
   return null;
 }
 
 /**
- * 从会话日志里读最后一条 `session/title`。
- *
- * 日志是**追加写入**的多段 zstd 帧（不是单帧），标准解码器只认第一帧会报错，
- * 所以按 magic 逐帧定位、各自解压后合并。只取最后一条标题事件。
+ * 从投影缓存里取标题：一份 JSON 小读，比扫整份会话日志便宜几个数量级。
+ * 结构与 dsh-session-resume 的 titleFromProjCache 一致：
+ *   <DSH_HOME>/storages/session_projcache/sessions/<id>.json → record.rows.title.val
  */
-export function readSessionTitle(home, sessionId) {
-  const file = findSessionLog(home, sessionId);
-  if (!file) return null;
-  let st;
-  try { st = fs.statSync(file); } catch { return null; }
-  const hit = titleCache.get(file);
-  if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return hit.title;
+async function titleFromProjCache(home, sessionId) {
+  const raw = String(sessionId || '');
+  const bare = raw.replace(/^session-/, '');
+  const dir = path.join(home, 'storages', 'session_projcache', 'sessions');
+  const names = new Set([`session-${bare}.json`, `${bare}.json`, `${raw}.json`]);
+  for (const name of names) {
+    try {
+      const j = JSON.parse(await fsp.readFile(path.join(dir, name), 'utf8'));
+      const v = j && j.record && j.record.rows && j.record.rows.title && j.record.rows.title.val;
+      if (typeof v === 'string' && v) return v;
+    } catch { /* 换下一个文件名 */ }
+  }
+  return null;
+}
 
-  let title = null;
+/**
+ * 兜底：异步读会话日志**尾部**一小块，从后往前找 `session/title`。
+ * 只消费末尾 TAIL_BYTES（不是整份日志）；解压走异步 zstd（libuv 线程池，不堵主线程）。
+ */
+async function readTitleFromLogTail(home, sessionId) {
+  const file = await findSessionLog(home, sessionId);
+  if (!file) return null;
+  let fh = null;
   try {
-    const buf = fs.readFileSync(file);
-    let i = 0;
-    while ((i = buf.indexOf(ZSTD_MAGIC, i)) !== -1) {
+    fh = await fsp.open(file, 'r');
+    const st = await fh.stat();
+    if (!st.size) return null;
+    const start = Math.max(0, st.size - TAIL_BYTES);
+    const len = st.size - start;
+    const buf = Buffer.allocUnsafe(len);
+    const { bytesRead } = await fh.read(buf, 0, len, start);
+    if (!bytesRead) return null;
+    const view = bytesRead === len ? buf : buf.subarray(0, bytesRead);
+    const offsets = [];
+    let i = -1;
+    while ((i = view.indexOf(ZSTD_MAGIC, i + 1)) !== -1) offsets.push(i);
+    let title = null;
+    for (let k = offsets.length - 1; k >= 0 && !title; k -= 1) {
       try {
-        const text = zstdDecompressSync(buf.subarray(i)).toString('utf8');
+        const text = (await zstdDecompressAsync(view.subarray(offsets[k]))).toString('utf8');
         for (const line of text.split('\n')) {
           if (!line) continue;
           let ev;
           try { ev = JSON.parse(line); } catch { continue; }
           if (ev && ev.type === 'session/title' && ev.data && typeof ev.data.title === 'string') title = ev.data.title;
         }
-      } catch { /* 单帧坏掉就跳过，别让整次读取失败 */ }
-      i += ZSTD_MAGIC.length;
+      } catch { /* 尾部第一帧可能被截断；单帧坏掉就跳过 */ }
     }
+    return title;
   } catch {
     return null;
+  } finally {
+    if (fh) { try { await fh.close(); } catch { /* ignore */ } }
   }
-  titleCache.set(file, { mtimeMs: st.mtimeMs, size: st.size, title });
+}
+
+/**
+ * 取某个会话的标题（异步）：投影缓存优先 → 日志尾部有限扫描兜底 → null。
+ * 不再在 HTTP 请求路径里同步整读 + 同步解压整份会话日志。
+ */
+export async function readSessionTitle(home, sessionId) {
+  const key = `${home}|${sessionId}`;
+  const hit = titleCache.get(key);
+  if (hit && hit.expiresAt > Date.now()) return hit.title;
+  let title = null;
+  try { title = await titleFromProjCache(home, sessionId); } catch { /* ignore */ }
+  if (!title) { try { title = await readTitleFromLogTail(home, sessionId); } catch { /* ignore */ } }
+  titleCache.set(key, { title: title || null, expiresAt: Date.now() + TITLE_TTL_MS });
   return title;
 }
 
 /**
- * 读会话列表：标题依次尝试 agents 的 title/name → 会话日志的 session/title → 短 id。
+ * 读会话列表：标题依次尝试 agents 的 title/name → 投影缓存/日志尾部（异步）→ 短 id。
  * 短 id 只取 uuid 前 8 位并加省略号，避免侧边栏被一长串 uuid 撑爆。
  */
-function readSessions(ctx, home) {
+async function readSessions(ctx, home) {
   try {
     const agents = ctx && typeof ctx.get === 'function' ? ctx.get('agents') : undefined;
     if (!agents || typeof agents.list !== 'function') return [];
-    return agents.list().map((a) => {
+    const rows = await Promise.all((agents.list() || []).map(async (a) => {
       const id = String((a && a.id) || '');
       const direct = String((a && (a.title || a.name)) || '').trim();
       const shortId = String(id).replace(/^session-/, '').slice(0, 8);
-      const fromLog = direct === '' ? readSessionTitle(home, id) : null;
+      const fromLog = direct === '' && id ? await readSessionTitle(home, id) : null;
       return {
         id,
         title: direct || fromLog || (shortId || id),
         role: a && a.identity ? String(a.identity) : undefined,
       };
-    }).filter((s) => s.id !== '');
+    }));
+    return rows.filter((s) => s.id !== '');
   } catch {
     return [];
   }
@@ -141,12 +194,12 @@ function readSessions(ctx, home) {
  *
  * @returns {{tasks:Array, status:string, schemaVersion?:number|undefined, file:string}}
  */
-export function readTaskList(home) {
+export async function readTaskList(home) {
   const base = resolveHome(home);
   const file = path.join(base, 'dsh-task-manage', 'tasks.json');
   let parsed;
   try {
-    parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    parsed = JSON.parse(await fsp.readFile(file, 'utf8'));
   } catch (error) {
     const missing = error && error.code === 'ENOENT';
     if (!missing) log(`读任务卡失败：${(error && error.message) || error}`);
@@ -154,19 +207,19 @@ export function readTaskList(home) {
   }
   const schemaVersion = parsed && parsed.schemaVersion;
 
-  // 新库：交给 store（唯一真相源的读写实现），坏文件由它按既有规矩处理
+  // 新库：一次读、一次 parse 后直接按同一 schema 取 tasks（原实现这里会再同步读一遍）。
+  // 桥是只读视图，不在这里改名/修复坏文件；坏形状按 unreadable 返回。
   if (schemaVersion === 1) {
-    try {
-      const tasks = store.readTasks({ home: base });
+    if (parsed.tasks && typeof parsed.tasks === 'object' && parsed.tasks !== null) {
       return {
-        tasks: normalizeTaskList(tasks),
+        tasks: normalizeTaskList(parsed.tasks),
         status: 'ok',
         schemaVersion,
         file,
       };
-    } catch (error) {
-      log(`store.readTasks 失败，回退直读：${(error && error.message) || error}`);
     }
+    log('tasks.json schemaVersion=1 但缺 tasks 对象，按 unreadable 返回');
+    return { tasks: [], status: 'unreadable', schemaVersion, file };
   }
 
   const rawTasks = parsed && typeof parsed.tasks === 'object' && parsed.tasks !== null ? parsed.tasks : {};
@@ -197,10 +250,9 @@ function normalizeTaskList(tasksObj) {
 /**
  * 组装一次树快照。导出供测试/其它入口直接调用。
  */
-export function snapshot(ctx, { home } = {}) {
+export async function snapshot(ctx, { home } = {}) {
   const base = resolveHome(home);
-  const sessions = readSessions(ctx, base);
-  const loaded = readTaskList(base);
+  const [sessions, loaded] = await Promise.all([readSessions(ctx, base), readTaskList(base)]);
   const tree = buildTree({ sessions, tasks: loaded.tasks }, { workspaceLabel: 'PicoPhone' });
   return {
     ok: true,
@@ -213,18 +265,18 @@ export function snapshot(ctx, { home } = {}) {
   };
 }
 
-function handleHttpRequest(req, res) {
+async function handleHttpRequest(req, res) {
   const url = new URL(req.url || '/.dsh-task-tree', 'http://127.0.0.1');
   const action = url.pathname.replace(/^\/\.dsh-task-tree\/?/, '').replace(/\/+$/, '') || '';
   try {
     if (req.method === 'GET' && (action === 'data' || action === '')) {
-      jsonReply(res, 200, snapshot(activeCtx));
+      jsonReply(res, 200, await snapshot(activeCtx));
       return;
     }
     jsonReply(res, 404, { ok: false, error: 'not-found' });
   } catch (error) {
     // 树是视图：出错也返回 200 + ok:false，前端能显示原因，而不是一个纯 500
-    jsonReply(res, 200, { ok: false, error: String((error && error.message) || error) });
+    try { jsonReply(res, 200, { ok: false, error: String((error && error.message) || error) }); } catch { /* headers 已发 */ }
   }
 }
 

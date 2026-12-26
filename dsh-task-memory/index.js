@@ -95,7 +95,8 @@ export function estimateTokens(text) {
   let cjk = 0;
   let other = 0;
   for (const ch of text) {
-    if (/[\u3000-\u303f\u3400-\u9fff\uf900-\ufaff\uff00-\uffef]/.test(ch)) cjk += 1;
+    const c = ch.codePointAt(0);
+    if ((c >= 0x3000 && c <= 0x303f) || (c >= 0x3400 && c <= 0x9fff) || (c >= 0xf900 && c <= 0xfaff) || (c >= 0xff00 && c <= 0xffef)) cjk += 1;
     else other += 1;
   }
   return cjk + Math.ceil(other / 4);
@@ -226,6 +227,7 @@ export function rawFile(id) { return path.join(RAW_DIR, `${id}.jsonl`); }
 export function saveCard(card) {
   ensureDirs();
   writeAtomic(taskFile(card.id), JSON.stringify(card, null, 2));
+  CARD_CACHE.delete(path.basename(taskFile(card.id)));
   return card;
 }
 
@@ -291,12 +293,35 @@ export function removeFromIndex(id) {
 }
 
 /** 扫盘：某个会话里还开着的任务（取最深的一个，即最后打开的）。 */
-export function findOpenTask(sessionId) {
+// 每张卡按 mtime+size 缓存解析结果：原先每次 pre-execute / prompt 都要把全部卡
+// readFileSync+JSON.parse 一遍。目录仍扫，但未变的文件不再读内容。
+const CARD_CACHE = new Map(); // fileName -> { mtimeMs, size, card }
+function readAllCards() {
   let names = [];
-  try { names = fs.readdirSync(TASK_DIR).filter((n) => n.endsWith('.json')); } catch { return null; }
-  const open = [];
+  try { names = fs.readdirSync(TASK_DIR).filter((n) => n.endsWith('.json')); } catch { return []; }
+  const alive = new Set(names);
+  for (const k of CARD_CACHE.keys()) if (!alive.has(k)) CARD_CACHE.delete(k);
+  const cards = [];
   for (const n of names) {
-    const card = readJson(path.join(TASK_DIR, n), null);
+    const file = path.join(TASK_DIR, n);
+    let st;
+    try { st = fs.statSync(file); } catch { CARD_CACHE.delete(n); continue; }
+    const hit = CARD_CACHE.get(n);
+    if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
+      if (hit.card) cards.push(hit.card);
+      continue;
+    }
+    const card = readJson(file, null);
+    CARD_CACHE.set(n, { mtimeMs: st.mtimeMs, size: st.size, card });
+    if (card) cards.push(card);
+  }
+  return cards;
+}
+
+export function findOpenTask(sessionId) {
+  const cards = readAllCards();
+  const open = [];
+  for (const card of cards) {
     if (!card || card.status !== 'open') continue;
     if (sessionId && card.sessionId !== sessionId) continue;
     open.push(card);
@@ -307,13 +332,7 @@ export function findOpenTask(sessionId) {
 }
 
 export function listCards({ limit = 10 } = {}) {
-  let names = [];
-  try { names = fs.readdirSync(TASK_DIR).filter((n) => n.endsWith('.json')); } catch { return []; }
-  const cards = [];
-  for (const n of names) {
-    const card = readJson(path.join(TASK_DIR, n), null);
-    if (card) cards.push(card);
-  }
+  const cards = readAllCards();
   cards.sort((a, b) => String(b.closedAt || b.openedAt).localeCompare(String(a.closedAt || a.openedAt)));
   return cards.slice(0, Math.max(1, limit));
 }
@@ -437,7 +456,7 @@ export function recallCooldownRemain(id, { cooldownSec = 60, now = Date.now() } 
 }
 
 /** 拼出读回文本（卡 + 可选原文），不做预算判断。 */
-export function recallTextFor(id, rawLimit = 0) {
+export function recallTextFor(id, rawLimit = 0, rawOut = null) {
   const card = loadCard(id);
   if (!card) return null;
   const lines = [
@@ -452,6 +471,7 @@ export function recallTextFor(id, rawLimit = 0) {
   const n = Math.min(50, Math.max(0, Number(rawLimit) || 0));
   if (n > 0) {
     const raw = readRaw(id, n);
+    if (rawOut && typeof rawOut === 'object') rawOut.raw = raw;
     lines.push(`原文最后 ${raw.length} 条：`);
     for (const r of raw) lines.push('  ' + JSON.stringify(r).slice(0, 160));
   }
@@ -464,14 +484,15 @@ export function recallWithBudget(id, { rawLimit = 0, maxTokens = 400, cooldownSe
   if (!key) return { ok: false, reason: 'id 不能为空' };
   const cd = recallCooldownRemain(key, { cooldownSec, now });
   if (cd > 0) return { ok: false, reason: `该块冷却中，还剩 ${cd}s（同一块 ${cooldownSec}s 内不重复读回）` };
-  const text = recallTextFor(key, rawLimit);
+  const rawOut = {};
+  const text = recallTextFor(key, rawLimit, rawOut);
   if (text === null) return { ok: false, reason: `没有这张卡：${key}` };
   const tokens = estimateTokens(text);
   if (tokens > maxTokens) {
     return { ok: false, reason: `超出单次回填预算（${tokens}t > ${maxTokens}t）：把 rawLimit 调小，或分几次读` };
   }
   RECALL_STATE.set(key, now);
-  return { ok: true, text, tokens, card: loadCard(key) };
+  return { ok: true, text, tokens, card: loadCard(key), raw: rawOut.raw || [] };
 }
 
 // 占用比例：token-meter 没暴露服务，就用本进程累计 tokens 估。
@@ -799,7 +820,7 @@ function buildTools(cfg, log) {
         cooldownSec: cfg.recallCooldownSec,
       });
       if (!got.ok) return { ok: false, text: got.reason };
-      const raw = n > 0 ? readRaw(id, n) : [];
+      const raw = n > 0 ? (got.raw || []) : [];
       return { ok: true, id, card: got.card.card, tokens: got.tokens, raw, evicted: got.card.evicted === true, text: got.text };
     },
   };
@@ -915,9 +936,10 @@ export function applyLegacy(ctx, config) {
           return { kind: 'deny', reason: denied };
         }
         // 用量估算：拿不到 token-meter 就按本进程累计 tokens 估占用比例。
-        noteUsage(estimateTokens(JSON.stringify((exec && exec.arguments) || {})));
+        const rawArgs = JSON.stringify((exec && exec.arguments) || {});
+        noteUsage(estimateTokens(rawArgs));
         if (openTask && !toolName.startsWith('task_')) {
-          const digest = JSON.stringify(exec && exec.arguments ? exec.arguments : {}).slice(0, cfg.rawDigestChars);
+          const digest = rawArgs.slice(0, cfg.rawDigestChars);
           appendRaw(openTask.id, { t: new Date().toISOString(), tool: toolName, args: digest });
         }
         // 自动触发：60% 记候选，70% 换出，80% 强制。

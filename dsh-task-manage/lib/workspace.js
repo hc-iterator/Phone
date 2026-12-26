@@ -17,9 +17,10 @@
  */
 
 import * as fs from 'node:fs';
+import fsp from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 
 export const WORKSPACE_ID_RE = /^[0-9a-f]{4}$/;
 
@@ -53,37 +54,60 @@ export function saveRegistry(home, reg) {
   } catch (e) { return { ok: false, error: String((e && e.message) || e) }; }
 }
 
-/** 跑 git：参数数组、stdio ignore、只认退出码 */
+/** 跑 git（异步）：参数数组、stdio ignore、只认退出码；最多等 60 秒，不堵主事件循环。 */
 export function git(cwd, args) {
-  try {
-    const r = spawnSync('git', args, { cwd, stdio: 'ignore', timeout: 60000, windowsHide: true });
-    if (r.error) return { ok: false, unavailable: true, error: String(r.error.message || r.error) };
-    return { ok: r.status === 0, status: r.status };
-  } catch (e) { return { ok: false, unavailable: true, error: String((e && e.message) || e) }; }
+  return new Promise((resolve) => {
+    let child;
+    let settled = false;
+    let timer = null;
+    const settle = (value) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve(value);
+    };
+    try {
+      child = spawn('git', args, { cwd, stdio: 'ignore', windowsHide: true });
+    } catch (e) {
+      settle({ ok: false, unavailable: true, error: String((e && e.message) || e) });
+      return;
+    }
+    child.once('error', (e) => {
+      settle({ ok: false, unavailable: true, error: String((e && e.message) || e) });
+    });
+    child.once('close', (code, signal) => {
+      settle({ ok: code === 0, status: code, ...(signal ? { signal } : {}) });
+    });
+    timer = setTimeout(() => {
+      try { child.kill(); } catch { /* ignore */ }
+      settle({ ok: false, status: null, timedOut: true, error: 'git timeout after 60000ms' });
+    }, 60000);
+    if (typeof timer.unref === 'function') timer.unref();
+  });
 }
 
-/** 递归复制（清空目标后复制） */
-export function mirrorTree(src, dst) {
-  fs.mkdirSync(dst, { recursive: true });
-  for (const e of fs.readdirSync(src, { withFileTypes: true })) {
+/** 递归复制（异步，逐项 await，别把大树复制堵在主事件循环上） */
+export async function mirrorTree(src, dst) {
+  await fsp.mkdir(dst, { recursive: true });
+  for (const e of await fsp.readdir(src, { withFileTypes: true })) {
     const s = path.join(src, e.name);
     const d = path.join(dst, e.name);
-    if (e.isDirectory()) mirrorTree(s, d);
-    else if (e.isFile()) fs.copyFileSync(s, d);
+    if (e.isDirectory()) await mirrorTree(s, d);
+    else if (e.isFile()) await fsp.copyFile(s, d);
   }
 }
 
-export function emptyDir(abs) {
+export async function emptyDir(abs) {
   let entries = [];
-  try { entries = fs.readdirSync(abs); } catch { return; }
-  for (const n of entries) fs.rmSync(path.join(abs, n), { recursive: true, force: true });
+  try { entries = await fsp.readdir(abs); } catch { return; }
+  for (const n of entries) await fsp.rm(path.join(abs, n), { recursive: true, force: true });
 }
 
-export function countFiles(abs) {
+export async function countFiles(abs) {
   let n = 0;
   let entries = [];
-  try { entries = fs.readdirSync(abs, { withFileTypes: true }); } catch { return 0; }
-  for (const e of entries) n += e.isDirectory() ? countFiles(path.join(abs, e.name)) : 1;
+  try { entries = await fsp.readdir(abs, { withFileTypes: true }); } catch { return 0; }
+  for (const e of entries) n += e.isDirectory() ? await countFiles(path.join(abs, e.name)) : 1;
   return n;
 }
 
@@ -120,7 +144,7 @@ export function safeName(name) {
  * init：把一个库的 /code 子库 clone 成一份工作区。
  * @param {{home?:string, name:string, codeDir:string, now?:number}} o
  */
-export function init({ home = dshHome(), name, codeDir, now = Date.now() } = {}) {
+export async function init({ home = dshHome(), name, codeDir, now = Date.now() } = {}) {
   const sn = safeName(name);
   if (!sn.ok) return sn;
   if (!codeDir) return { ok: false, code: 'bad_source', error: 'init 需要 codeDir（库根下的 code 子库路径）' };
@@ -140,10 +164,10 @@ export function init({ home = dshHome(), name, codeDir, now = Date.now() } = {})
 
   // 优先 git clone（如果源是 git 仓库）；否则目录镜像（记录 mode，绝不假装 clone 成功）
   let mode = 'clone';
-  const g = git(dir, ['clone', '--quiet', src, target]);
+  const g = await git(dir, ['clone', '--quiet', src, target]);
   if (!g.ok) {
     mode = 'mirror';
-    try { mirrorTree(src, target); } catch (e) {
+    try { await mirrorTree(src, target); } catch (e) {
       return { ok: false, code: 'init_failed', error: String((e && e.message) || e) };
     }
   }
@@ -155,7 +179,7 @@ export function init({ home = dshHome(), name, codeDir, now = Date.now() } = {})
 }
 
 /** clean：用 /code 强制覆盖工作区（丢掉工作区里的改动） */
-export function clean({ home = dshHome(), name, id, now = Date.now() } = {}) {
+export async function clean({ home = dshHome(), name, id, now = Date.now() } = {}) {
   const reg = loadRegistry(home);
   const hit = locate(reg, { name, id });
   if (!hit) return { ok: false, code: 'not_found', error: '找不到这个工作区（name/id 都不匹配）' };
@@ -163,13 +187,13 @@ export function clean({ home = dshHome(), name, id, now = Date.now() } = {}) {
   if (!fs.existsSync(rec.source)) return { ok: false, code: 'source_missing', error: `源 /code 不存在：${rec.source}` };
 
   fs.mkdirSync(rec.codePath, { recursive: true });
-  const before = countFiles(rec.codePath);
-  emptyDir(rec.codePath);
+  const before = await countFiles(rec.codePath);
+  await emptyDir(rec.codePath);
 
   let mode = 'mirror';
-  const g = git(path.dirname(rec.codePath), ['clone', '--quiet', rec.source, rec.codePath]);
+  const g = await git(path.dirname(rec.codePath), ['clone', '--quiet', rec.source, rec.codePath]);
   if (!g.ok) {
-    try { mirrorTree(rec.source, rec.codePath); } catch (e) {
+    try { await mirrorTree(rec.source, rec.codePath); } catch (e) {
       return { ok: false, code: 'clean_failed', error: String((e && e.message) || e) };
     }
   } else mode = 'clone';
@@ -201,11 +225,11 @@ export function find({ home = dshHome(), name, id, nameRe, time } = {}) {
 }
 
 /** delete：删注册项 + 删目录 */
-export function remove({ home = dshHome(), name, id } = {}) {
+export async function remove({ home = dshHome(), name, id } = {}) {
   const reg = loadRegistry(home);
   const hit = locate(reg, { name, id });
   if (!hit) return { ok: false, code: 'not_found', error: '找不到这个工作区（name/id 都不匹配）' };
-  try { fs.rmSync(hit.rec.path, { recursive: true, force: true }); } catch (e) {
+  try { await fsp.rm(hit.rec.path, { recursive: true, force: true }); } catch (e) {
     return { ok: false, code: 'delete_failed', error: String((e && e.message) || e) };
   }
   delete reg.items[hit.id];
@@ -215,7 +239,7 @@ export function remove({ home = dshHome(), name, id } = {}) {
 }
 
 /** push：把工作区同步回 /code */
-export function push({ home = dshHome(), name, id, now = Date.now() } = {}) {
+export async function push({ home = dshHome(), name, id, now = Date.now() } = {}) {
   const reg = loadRegistry(home);
   const hit = locate(reg, { name, id });
   if (!hit) return { ok: false, code: 'not_found', error: '找不到这个工作区（name/id 都不匹配）' };
@@ -225,17 +249,17 @@ export function push({ home = dshHome(), name, id, now = Date.now() } = {}) {
   const pushed = [];
   let mode = 'mirror';
   // 工作区是 git 仓库且有 origin ⇒ 走 commit+push；否则目录镜像回 /code
-  const isRepo = git(rec.codePath, ['rev-parse', '--git-dir']).ok;
+  const isRepo = (await git(rec.codePath, ['rev-parse', '--git-dir'])).ok;
   if (isRepo && fs.existsSync(path.join(rec.codePath, '.git'))) {
-    git(rec.codePath, ['add', '-A']);
-    git(rec.codePath, ['-c', 'user.email=t@t', '-c', 'user.name=task-manage', 'commit', '-m', `workspace ${hit.id} push`]);
-    if (git(rec.codePath, ['push', '--quiet', 'origin', 'HEAD']).ok) {
+    await git(rec.codePath, ['add', '-A']);
+    await git(rec.codePath, ['-c', 'user.email=t@t', '-c', 'user.name=task-manage', 'commit', '-m', `workspace ${hit.id} push`]);
+    if ((await git(rec.codePath, ['push', '--quiet', 'origin', 'HEAD'])).ok) {
       mode = 'git-push';
       pushed.push('origin');
     }
   }
   if (mode !== 'git-push') {
-    try { mirrorTree(rec.codePath, rec.source); } catch (e) {
+    try { await mirrorTree(rec.codePath, rec.source); } catch (e) {
       return { ok: false, code: 'push_failed', error: String((e && e.message) || e) };
     }
   }
@@ -245,5 +269,5 @@ export function push({ home = dshHome(), name, id, now = Date.now() } = {}) {
   rec.lastPushAt = now;
   const w = saveRegistry(home, reg);
   if (!w.ok) return { ok: false, code: 'save_failed', error: w.error };
-  return { ok: true, workspaceid: hit.id, name: rec.name, mode, to: rec.source, files: countFiles(rec.codePath) };
+  return { ok: true, workspaceid: hit.id, name: rec.name, mode, to: rec.source, files: await countFiles(rec.codePath) };
 }

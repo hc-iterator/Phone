@@ -23,9 +23,11 @@
 
 import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
+import fsp from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { AckLedger, FIXED_ACK_PROMPT, shouldTrackAck, canStopTask } from './lib/ack.js';
+import { ContinuationScheduler, resolveContinuationOptions } from './lib/continuation.js';
 
 export const name = '@local/dsh-agent-bus';
 /*
@@ -354,6 +356,51 @@ export function resolveBroadcastTargets(liveIds, rawTargets, { sender = '', incl
 }
 
 
+/**
+ * 从审计日志尾部往前异步分块读，最多取 limit 条发给 me 的 send 记录（按时间正序返回）。
+ * 不再 readFileSync 整份可能无限增长的 bus.jsonl，也不再把每一行都同步 JSON.parse。
+ */
+async function readInboxFromLog(me, limit) {
+  let fh = null;
+  try {
+    fh = await fsp.open(LOG, 'r');
+    const st = await fh.stat();
+    let pos = st.size;
+    const CHUNK = 64 * 1024;
+    let carry = Buffer.alloc(0);
+    const mine = [];
+    while (pos > 0 && mine.length < limit) {
+      const len = Math.min(CHUNK, pos);
+      pos -= len;
+      const buf = Buffer.allocUnsafe(len);
+      const { bytesRead } = await fh.read(buf, 0, len, pos);
+      const data = Buffer.concat([buf.subarray(0, bytesRead), carry]);
+      const segs = [];
+      let start = 0;
+      for (let i = 0; i < data.length; i += 1) {
+        if (data[i] === 10) { segs.push(data.subarray(start, i)); start = i + 1; }
+      }
+      const rest = data.subarray(start);
+      if (pos > 0) carry = Buffer.from(rest);
+      else if (rest.length) segs.push(rest);
+      for (let k = segs.length - 1; k >= 0 && mine.length < limit; k -= 1) {
+        const line = segs[k].toString('utf8').trim();
+        if (!line) continue;
+        try {
+          const r = JSON.parse(line);
+          if (r.ev === 'send' && r.to === me && r.ok) mine.push(r);
+        } catch {}
+      }
+    }
+    mine.reverse();
+    return mine;
+  } catch {
+    return [];
+  } finally {
+    if (fh) { try { await fh.close(); } catch { /* ignore */ } }
+  }
+}
+
 export function apply(ctx, config = {}) {
   ensureDir();
   /** 轮末 ack 台账（默认 ackEnforce=false：只记账、不唤醒） */
@@ -430,6 +477,11 @@ export function apply(ctx, config = {}) {
             }
           };
           trace('enter');
+          if (type === 'user/message') {
+            // 有入站答复（PM/用户/其它 Agent）到达：解除 returnQuestion 的等待闸门。
+            try { contScheduler.noteInbound(id); } catch { /* 调度器状态问题不能影响会话事件 */ }
+            return;
+          }
           if (type === 'tool/call') {
             const set = turnTools.get(id) ?? new Set();
             set.add(String(ev.data?.name ?? ''));
@@ -468,6 +520,8 @@ export function apply(ctx, config = {}) {
           if (type === 'turn/end') {
             trace('turn-end');
             onTurnEnded(id);
+            // 自动续派：干完一轮且绑定任务未完成 → 排一次续派；等 PM 答复时 noteTurnEnd 自己会拦住。
+            try { contScheduler.noteTurnEnd(id, Date.now()); armContTimer(); } catch { /* 调度失败只影响续派 */ }
           }
         } catch (e) {
           // 观察者不能把会话弄坏，但也不能悄悄吞掉：自动转发失败必须留痕，否则"没收到回话"
@@ -570,9 +624,9 @@ export function apply(ctx, config = {}) {
       // 造成信息延迟。DSH 的"插话发送"走的是 steer ⇒ send(input,'next-step',true)，
       // 在下一个 step 开始前（上一次工具结果之后）就被读走。这里对齐 steer 语义。
       // 2026-11-12：群发需要 'turn' 模式，所以把边界变成参数；默认仍是 steer。
-      if (mode === 'steer' && typeof agent.steer === 'function') { agent.steer(msg); return { ok: true, mode: 'steer' }; }
-      if (typeof agent.followup === 'function') { agent.followup(msg); return { ok: true, mode: 'followup' }; }
-      if (typeof agent.steer === 'function') { agent.steer(msg); return { ok: true, mode: 'steer' }; }
+      if (mode === 'steer' && typeof agent.steer === 'function') { agent.steer(msg); noteInboundFromBus(toId); return { ok: true, mode: 'steer' }; }
+      if (typeof agent.followup === 'function') { agent.followup(msg); noteInboundFromBus(toId); return { ok: true, mode: 'followup' }; }
+      if (typeof agent.steer === 'function') { agent.steer(msg); noteInboundFromBus(toId); return { ok: true, mode: 'steer' }; }
       // 旧的 inbox.send 分支已删除：Inbox 没有 send 方法，'turn' 也不是合法边界（查证见
       // docs/调查-消息插入延迟.md），属于死代码。
       return { ok: false, error: '该 Agent 既没有 steer 也没有 followup，无法投递' };
@@ -590,7 +644,7 @@ export function apply(ctx, config = {}) {
    */
   const deliverWithWake = async (toId, text, senderId, mode = 'steer') => {
     const first = deliver(toId, text, senderId, mode);
-    if (first.ok) return { ...first, via: 'live' };
+    if (first.ok) { watchSession(toId); return { ...first, via: 'live' }; }
 
     let sc = null;
     try { sc = ctx.get ? ctx.get('sessionController') : undefined; } catch { sc = null; }
@@ -614,9 +668,9 @@ export function apply(ctx, config = {}) {
     }
     const msg = buildAgentMessage(senderId, text);
     try {
-      if (mode === 'steer' && typeof agent.steer === 'function') { agent.steer(msg); return { ok: true, mode: 'steer', via: 'wake' }; }
-      if (typeof agent.followup === 'function') { agent.followup(msg); return { ok: true, mode: 'followup', via: 'wake' }; }
-      if (typeof agent.steer === 'function') { agent.steer(msg); return { ok: true, mode: 'steer', via: 'wake' }; }
+      if (mode === 'steer' && typeof agent.steer === 'function') { agent.steer(msg); watchSession(toId); noteInboundFromBus(toId); return { ok: true, mode: 'steer', via: 'wake' }; }
+      if (typeof agent.followup === 'function') { agent.followup(msg); watchSession(toId); noteInboundFromBus(toId); return { ok: true, mode: 'followup', via: 'wake' }; }
+      if (typeof agent.steer === 'function') { agent.steer(msg); watchSession(toId); noteInboundFromBus(toId); return { ok: true, mode: 'steer', via: 'wake' }; }
       return { ok: false, error: '唤醒后的 Agent 既没有 steer 也没有 followup' };
     } catch (e) {
       return { ok: false, error: '唤醒后投递失败：' + (e && e.message ? e.message : String(e)) };
@@ -683,16 +737,7 @@ export function apply(ctx, config = {}) {
     async execute(args, exec) {
       const me = senderOf(exec);
       const limit = Math.min(Math.max(Number(args?.limit ?? 20), 1), 100);
-      let lines = [];
-      try { lines = fs.readFileSync(LOG, 'utf8').split('\n').filter(Boolean); } catch { lines = []; }
-      const mine = [];
-      for (const line of lines) {
-        try {
-          const r = JSON.parse(line);
-          if (r.ev === 'send' && r.to === me && r.ok) mine.push(r);
-        } catch {}
-      }
-      const tail = mine.slice(-limit);
+      const tail = await readInboxFromLog(me, limit);
       if (tail.length === 0) return { ok: true, count: 0, text: '没有收到过 Agent 消息。' };
       const text = tail.map((m) => `[${m.at}] ${m.from} · ${m.kind}${m.hop ? ` · hop=${m.hop}` : ''}\n${m.body}`).join('\n---\n');
       return { ok: true, count: tail.length, text };
@@ -885,6 +930,12 @@ export function apply(ctx, config = {}) {
    * 把 worker 的回话立刻（异步 Agent 消息）通知发起者。
    * returnOK / returnQuestion 都走这里；没有待回话的链时只是无害的空操作。
    */
+  function noteInboundFromBus(toId) {
+    // 消息已成功送进目标会话 = 它在等的答复到了。watchSession 顺带保证 turn/end 可被续派器看到。
+    try { watchSession(toId); } catch { /* ignore */ }
+    try { contScheduler.noteInbound(toId); } catch { /* ignore */ }
+  }
+
   const notifyReply = async (from, label, body) => {
     const entry = chain.takeReply(from);
     if (!entry) return { ok: true, notified: false, text: `已收到（${label}）；当前没有待回话的发起者` };
@@ -894,6 +945,10 @@ export function apply(ctx, config = {}) {
       ev: 'reply', via: label, from, to: entry.from, ok: sent.ok,
       error: sent.ok ? null : sent.error, body,
     });
+    if (sent.ok && label === 'question') {
+      // 问 PM 了：从这一刻起续派器必须阻塞，直到收到答复；不能因超时把问题当没问过。
+      try { contScheduler.noteAwaiting(from, { to: entry.from, question: body }); } catch { /* ignore */ }
+    }
     return sent.ok
       ? { ok: true, notified: true, to: entry.from, text: `已把${label}回话立刻通知 ${entry.from}` }
       : { ok: false, notified: false, to: entry.from, text: sent.error };
@@ -1080,6 +1135,128 @@ export function apply(ctx, config = {}) {
     return { ok: false, error: 'targets 必须是数组，或字符串 "all" / "running"' };
   }
 
+  // ── 自动续派（保活）──────────────────────────────────────────────────
+  // 只在 worker 的 turn/end 后给它绑定的「非终止态」任务排期；等待 PM 答复（returnQuestion）时永远阻塞。
+  // 状态落在 DSH_HOME 下（跨重启保留），不复用 os.tmpdir 的审计目录。
+  const contRaw = config && typeof config.continuation === 'object' ? config.continuation : (config && config.continuation === false ? { enabled: false } : {});
+  const contOpts = resolveContinuationOptions(contRaw);
+  const contStateFile = (contRaw && contRaw.stateFile) || path.join(dshHome(), 'dsh-agent-bus', 'continuation.json');
+  const contTasksFile = (contRaw && contRaw.tasksFile) || path.join(dshHome(), 'dsh-task-manage', 'tasks.json');
+  let contState = { version: 1, workers: {} };
+  try {
+    const j = JSON.parse(fs.readFileSync(contStateFile, 'utf8'));
+    if (j && j.workers && typeof j.workers === 'object') contState = { version: 1, workers: j.workers };
+  } catch { /* 没有/坏了就从空状态开始 */ }
+  const saveContState = (st) => {
+    try {
+      fs.mkdirSync(path.dirname(contStateFile), { recursive: true });
+      const tmp = `${contStateFile}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify({ version: 1, workers: (st && st.workers) || {} }), 'utf8');
+      fs.renameSync(tmp, contStateFile);
+    } catch { /* 落盘失败不能弄坏会话 */ }
+  };
+  const readTaskCards = () => {
+    try {
+      const j = JSON.parse(fs.readFileSync(contTasksFile, 'utf8'));
+      return j && j.tasks && typeof j.tasks === 'object' ? j.tasks : {};
+    } catch { return {}; }
+  };
+  /** 没加载 → 不算在跑（可由 resolveAgent 冷唤醒）；status 取不到按老运行时视为在跑，宁可等。 */
+  const isAgentRunningNow = (id) => {
+    try {
+      const agents = ctx.get ? ctx.get('agents') : undefined;
+      const a = agents && typeof agents.get === 'function' ? agents.get(id) : undefined;
+      if (!a) return false;
+      return a.status === undefined || a.status === 'running';
+    } catch { return false; }
+  };
+  const taskLine = (t) => {
+    const st = t.status || {};
+    const short = (v) => String(v || '').replace(/^not_started$/, '未开始').replace(/^running$/, '运行中').replace(/^completed$/, '完成');
+    return `- ${t.name || t.id || '任务'}（${t.id || ''}） ${short(st.exploring)}/${short(st.coding)}/${short(st.testing)}`;
+  };
+  const ownerOfTasks = (tasks) => {
+    for (const t of tasks) {
+      const cand = (t && (t.owner || (t.roles && t.roles.manager))) || '';
+      if (cand) return String(cand);
+    }
+    return '';
+  };
+  const continuationWake = async (workerId, tasks) => {
+    watchSession(workerId);
+    const owner = ownerOfTasks(tasks);
+    const token = owner && owner !== workerId ? chain.open({ from: owner, to: workerId, hop: 0 }) : null;
+    const lines = tasks.slice(0, 5).map(taskLine);
+    if (tasks.length > 5) lines.push(`…另有 ${tasks.length - 5} 张任务`);
+    const text = `【系统·自动续派】你的任务还没完成，请继续推进：\n${lines.join('\n')}\n完成后用 task_round 推进并回报；需要 PM 决定时用 returnQuestion 提问并等待答复。`;
+    const sent = await deliverWithWake(workerId, text, owner || 'session-task-manage', 'steer');
+    if (sent.ok) { if (token) chain.markPushed(token); watchSession(workerId); }
+    else if (token) chain.settle(token);
+    audit({
+      ev: 'continuation-wake', to: workerId, ok: Boolean(sent.ok), error: sent.ok ? null : sent.error,
+      via: sent.via ?? null, tasks: tasks.map((t) => t.id || t.name),
+    });
+    return Boolean(sent.ok);
+  };
+  const continuationGiveUp = (workerId, tasks, info) => {
+    const owner = ownerOfTasks(tasks);
+    const ids = tasks.map((t) => t.id || t.name).join('、').slice(0, 160);
+    audit({ ev: 'continuation-giveup', worker: workerId, attempts: (info && info.attempts) || 0, tasks: tasks.map((t) => t.id || t.name) });
+    if (owner && owner !== workerId) {
+      void deliverWithWake(owner,
+        `【系统·自动续派暂停】${workerId} 连续 ${(info && info.attempts) || 0} 次唤醒没有进展（任务：${ids}）。已停自动续派；任务状态变化并再有轮末后会重新开始，也可人工唤醒。`,
+        'session-task-manage', 'steer');
+    }
+  };
+  const contScheduler = new ContinuationScheduler({
+    continuation: contRaw,
+    state: contState,
+    readTasks: readTaskCards,
+    wake: continuationWake,
+    isRunning: isAgentRunningNow,
+    onGiveUp: continuationGiveUp,
+    persist: saveContState,
+  });
+  let contTimer = null;
+  let contPollTimer = null;
+  let contTicking = false;
+  const runContTick = async () => {
+    if (contTicking) return;
+    contTicking = true;
+    try {
+      const res = await contScheduler.tick(Date.now());
+      if (res.length) audit({ ev: 'continuation-tick', results: res });
+    } catch (e) {
+      audit({ ev: 'continuation-error', error: e && e.message ? e.message : String(e) });
+    } finally {
+      contTicking = false;
+      armContTimer();
+    }
+  };
+  const armContTimer = () => {
+    if (contTimer) { clearTimeout(contTimer); contTimer = null; }
+    if (!contOpts.enabled) return;
+    const due = contScheduler.nextDueAt();
+    if (due == null) return;
+    const wait = Math.max(0, due - Date.now());
+    contTimer = setTimeout(() => { contTimer = null; void runContTick(); }, Math.min(wait, 2147483647));
+    if (typeof contTimer.unref === 'function') contTimer.unref();
+  };
+  if (contOpts.enabled) {
+    try { for (const id of liveIds()) watchSession(id); } catch { /* watcher 只是加速，轮询兜底 */ }
+    armContTimer();
+    contPollTimer = setInterval(() => {
+      try { for (const id of liveIds()) watchSession(id); } catch { /* ignore */ }
+      void runContTick();
+    }, contOpts.pollMs);
+    if (typeof contPollTimer.unref === 'function') contPollTimer.unref();
+    ctx.effect(() => () => {
+      if (contTimer) clearTimeout(contTimer);
+      if (contPollTimer) clearInterval(contPollTimer);
+      contTimer = null; contPollTimer = null;
+    }, 'dsh-agent-bus: continuation');
+  }
+
   ctx.effect(() => ctx.tools.register(defSend), 'dsh-agent-bus: agent_send');
   ctx.effect(() => ctx.tools.register(defBroadcast), 'dsh-agent-bus: agent_broadcast');
   ctx.effect(() => ctx.tools.register(defInbox), 'dsh-agent-bus: agent_inbox');
@@ -1139,6 +1316,3 @@ function senderOf(exec) {
   try { if (exec?.sessionId) return String(exec.sessionId); } catch {}
   return 'unknown';
 }
-
-
-

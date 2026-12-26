@@ -14,12 +14,15 @@
  *    （实测同一脚本在沙箱里 PrintWindow=false 全黑，pwsh 直跑正常）。
  */
 import { existsSync, mkdirSync, appendFileSync, readFileSync } from 'node:fs';
-import { execFileSync, spawn } from 'node:child_process';
+import { promises as fsp } from 'node:fs';
+import { execFile, spawn } from 'node:child_process';
+import { promisify } from 'node:util';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
+const execFileAsync = promisify(execFile);
 
 /** 插件放在 <PicoPhone>/dsh-plugins/dsh-gui，仓库在 <PicoPhone>/DeepSeekCode。 */
 function defaultRepo() {
@@ -54,10 +57,11 @@ function guiScriptPath(cfg, name) {
   return script;
 }
 
-function runGuiScript(cfg, name, argv, timeoutMs = 60000) {
-  return execFileSync('pwsh', ['-NoProfile', '-NonInteractive', '-File', guiScriptPath(cfg, name), ...argv], {
+async function runGuiScript(cfg, name, argv, timeoutMs = 60000) {
+  const { stdout } = await execFileAsync('pwsh', ['-NoProfile', '-NonInteractive', '-File', guiScriptPath(cfg, name), ...argv], {
     encoding: 'utf8', windowsHide: true, timeout: timeoutMs,
   });
+  return stdout;
 }
 
 // 审计（中危）：outFile 原来接受任意路径 ⇒ 能把已有文件覆盖成 PNG（实测 .txt 被换掉），
@@ -81,19 +85,19 @@ function guiOutPath(ext) {
 // ── 三级恢复：鼠标 + 焦点 + 输入法 ────────────────────────────────────────────
 // 只恢复鼠标是不够的：焦点没回来用户还得自己点一下，输入法没回来他下一个字就打错。
 // 这两步都走 tools/gui/env-guard.ps1；失败一律吞掉（恢复不了不该让动作本身失败）。
-function envGuard(cfg, argv) {
+async function envGuard(cfg, argv) {
   try {
-    execFileSync('pwsh', ['-NoProfile', '-NonInteractive', '-File', guiScriptPath(cfg, 'env-guard.ps1'), ...argv], {
+    await execFileAsync('pwsh', ['-NoProfile', '-NonInteractive', '-File', guiScriptPath(cfg, 'env-guard.ps1'), ...argv], {
       encoding: 'utf8', windowsHide: true, timeout: 20000, stdio: ['ignore', 'pipe', 'ignore'],
     });
   } catch { /* best effort */ }
 }
 
-function envSnapshot(cfg) { envGuard(cfg, ['-Snapshot', '-Quiet']); }
-function envRestore(cfg, target) {
+async function envSnapshot(cfg) { await envGuard(cfg, ['-Snapshot', '-Quiet']); }
+async function envRestore(cfg, target) {
   const argv = ['-Restore', '-Quiet'];
   if (target) argv.push('-Target', String(target));
-  envGuard(cfg, argv);
+  await envGuard(cfg, argv);
 }
 
 // ── 真实屏幕守卫 ────────────────────────────────────────────────────────────
@@ -101,23 +105,24 @@ function envRestore(cfg, target) {
 // 又闪又抢焦点，用户当场就看到鼠标乱跑。所以：**没有第二块屏就拒绝**，除非显式放行。
 let __screenCache = { at: 0, count: 0 };
 
-function screenCount(cfg) {
+async function screenCount(cfg) {
   const now = Date.now();
   if (now - __screenCache.at < 5000) return __screenCache.count;
   let count = 1;
   try {
-    const out = execFileSync('pwsh', ['-NoProfile', '-NonInteractive', '-Command',
+    const { stdout: out } = await execFileAsync('pwsh', ['-NoProfile', '-NonInteractive', '-Command',
       '[System.Windows.Forms.Screen]::AllScreens.Count'], { encoding: 'utf8', windowsHide: true, timeout: 15000 });
     const n = Number(String(out).trim());
     if (Number.isFinite(n)) count = n;
   } catch { count = 1; }
-  __screenCache = { at: now, count };
+  // 缓存时间在探测完成后才起算（旧版用阻塞前的 now，15s 探测自己就吃光了 TTL）。
+  __screenCache = { at: Date.now(), count };
   return count;
 }
 
-function realScreenAllowed(cfg, args) {
+async function realScreenAllowed(cfg, args) {
   if (args && args.allowRealScreen === true) return true;
-  return screenCount(cfg) >= 2;
+  return (await screenCount(cfg)) >= 2;
 }
 
 function noVirtualScreen() {
@@ -166,7 +171,19 @@ async function opGuiOps(cfg, args = {}) {
   limit = Math.min(Math.floor(limit), 200);
   try {
     if (!existsSync(journalPath())) return { ok: true, exitCode: 0, text: '（还没有任何操作记录）' };
-    const lines = readFileSync(journalPath(), 'utf8').trim().split('\n').filter(Boolean);
+    // 只从文件末尾读固定 256KB（旧版随 ops.jsonl 增长整份 readFileSync + split）。
+    const fh = await fsp.open(journalPath(), 'r');
+    let lines;
+    try {
+      const st = await fh.stat();
+      const start = Math.max(0, st.size - 256 * 1024);
+      const buf = Buffer.alloc(st.size - start);
+      await fh.read(buf, 0, buf.length, start);
+      lines = buf.toString('utf8').split('\n').filter(Boolean);
+      if (start > 0 && lines.length) lines.shift(); // 首行可能是被截断的半行
+    } finally {
+      await fh.close();
+    }
     const tail = lines.slice(-limit);
     const out = tail.map((l) => {
       try {
@@ -184,7 +201,7 @@ async function opGuiWindows(cfg, args = {}) {
   const argv = ['-Json'];
   if (args.all === true) argv.push('-All');
   try {
-    const windows = JSON.parse(runGuiScript(cfg, 'list-windows.ps1', argv, 30000));
+    const windows = JSON.parse(await runGuiScript(cfg, 'list-windows.ps1', argv, 30000));
     const lines = [`窗口 ${windows.length} 个：hwnd / 进程 / 尺寸@位置 / 标题`];
     for (const w of windows) lines.push(`  ${w.hwndHex}  ${w.process}  ${w.rect.w}x${w.rect.h}@${w.rect.x},${w.rect.y}  ${w.title}`);
     return { ok: true, exitCode: 0, windows, text: lines.join('\n') };
@@ -201,7 +218,7 @@ async function opGuiCapture(cfg, args = {}) {
   if (Number.isFinite(args.maxWidth) && args.maxWidth > 0) argv.push('-MaxWidth', String(args.maxWidth));
   if (args.raise === true) argv.push('-Raise');
   try {
-    const raw = runGuiScript(cfg, 'capture-window.ps1', argv, 60000);
+    const raw = await runGuiScript(cfg, 'capture-window.ps1', argv, 60000);
     return { ok: true, exitCode: 0, path: out, text: `${raw.trim()}\n图片：${out}` };
   } catch (error) {
     return { ok: false, exitCode: null, text: `截图失败：${error instanceof Error ? error.message : String(error)}` };
@@ -216,7 +233,7 @@ async function opGuiZoom(cfg, args = {}) {
     '-Size', String(Number.isFinite(args.size) ? Math.max(16, args.size) : 100),
     '-Scale', String(Number.isFinite(args.scale) ? Math.max(1, args.scale) : 1)];
   try {
-    const raw = runGuiScript(cfg, 'zoom-at.ps1', argv, 30000);
+    const raw = await runGuiScript(cfg, 'zoom-at.ps1', argv, 30000);
     return { ok: true, exitCode: 0, path: out, text: `${raw.trim()}\n图片：${out}` };
   } catch (error) {
     return { ok: false, exitCode: null, text: `放大镜失败：${error instanceof Error ? error.message : String(error)}` };
@@ -245,7 +262,7 @@ function launchAllowed(cfg, file) {
 async function opGuiLaunch(cfg, args = {}) {
   const file = String(args.file ?? '').trim();
   if (file === '') return { ok: false, exitCode: null, text: 'file 必填（例如 notepad.exe）' };
-  if (!realScreenAllowed(cfg, args)) return noVirtualScreen();
+  if (!(await realScreenAllowed(cfg, args))) return noVirtualScreen();
   if (!launchAllowed(cfg, file)) {
     return {
       ok: false, exitCode: null,
@@ -259,14 +276,14 @@ async function opGuiLaunch(cfg, args = {}) {
   if (Number.isFinite(args.waitSeconds)) argv.push('-WaitSeconds', String(args.waitSeconds));
   // 启动会短暂影响前台/光标 ⇒ 动作完把环境还回去，用户不会觉得"鼠标自己跑了"
   const wantRestore = args.restore !== false;
-  if (wantRestore) envSnapshot(cfg);
+  if (wantRestore) await envSnapshot(cfg);
   try {
-    const raw = execFileSync('pwsh', ['-NoProfile', '-NonInteractive', ...argv], { encoding: 'utf8', windowsHide: true, timeout: 60000 });
+    const raw = (await execFileAsync('pwsh', ['-NoProfile', '-NonInteractive', ...argv], { encoding: 'utf8', windowsHide: true, timeout: 60000 })).stdout;
     return { ok: true, exitCode: 0, text: raw.trim() };
   } catch (error) {
     return { ok: false, exitCode: null, text: `启动失败：${error instanceof Error ? error.message : String(error)}` };
   } finally {
-    if (wantRestore) envRestore(cfg, null);
+    if (wantRestore) await envRestore(cfg, null);
   }
 }
 
@@ -278,7 +295,7 @@ async function opGuiPlace(cfg, args = {}) {
   if (Number.isFinite(args.x)) argv.push('-X', String(args.x));
   if (Number.isFinite(args.y)) argv.push('-Y', String(args.y));
   try {
-    const raw = execFileSync('pwsh', ['-NoProfile', '-NonInteractive', ...argv], { encoding: 'utf8', windowsHide: true, timeout: 30000 });
+    const raw = (await execFileAsync('pwsh', ['-NoProfile', '-NonInteractive', ...argv], { encoding: 'utf8', windowsHide: true, timeout: 30000 })).stdout;
     return { ok: true, exitCode: 0, text: raw.trim() };
   } catch (error) {
     return { ok: false, exitCode: null, text: `挪动失败：${error instanceof Error ? error.message : String(error)}` };
@@ -293,7 +310,7 @@ async function opGuiVdd(cfg, args = {}) {
   else if (action === 'remove') argv.push('-Disable');
   else argv.push('-Status');
   try {
-    const raw = execFileSync('pwsh', ['-NoProfile', '-NonInteractive', ...argv], { encoding: 'utf8', windowsHide: true, timeout: 60000 });
+    const raw = (await execFileAsync('pwsh', ['-NoProfile', '-NonInteractive', ...argv], { encoding: 'utf8', windowsHide: true, timeout: 60000 })).stdout;
     // 屏数缓存必须失效：否则 add/remove 之后 5 秒内守卫仍按旧数量判断，
     // 表现为"刚开屏却被拒"或"屏已关却仍放行"（这种误判很难查）。
     __screenCache = { at: 0, count: 0 };
@@ -323,23 +340,23 @@ async function opGuiUia(cfg, args = {}) {
     if (args.onlyClickable === true) argv.push('-OnlyClickable');
   }
   // UIA invoke 虽然不动鼠标，但可能让目标窗口抢到焦点、也可能改掉输入法状态 ⇒ 同样做三级恢复
-  if (cmd === 'invoke' && !realScreenAllowed(cfg, args)) return noVirtualScreen();
+  if (cmd === 'invoke' && !(await realScreenAllowed(cfg, args))) return noVirtualScreen();
   const wantRestore = cmd === 'invoke' && args.restore !== false;
-  if (wantRestore) envSnapshot(cfg);
+  if (wantRestore) await envSnapshot(cfg);
   try {
-    const raw = execFileSync('pwsh', ['-NoProfile', '-NonInteractive', ...argv], { encoding: 'utf8', windowsHide: true, timeout: 60000 });
+    const raw = (await execFileAsync('pwsh', ['-NoProfile', '-NonInteractive', ...argv], { encoding: 'utf8', windowsHide: true, timeout: 60000 })).stdout;
     return { ok: true, exitCode: 0, text: raw.trim() };
   } catch (error) {
     return { ok: false, exitCode: null, text: `UIA 失败：${error instanceof Error ? error.message : String(error)}` };
   } finally {
-    if (wantRestore) envRestore(cfg, hwnd);
+    if (wantRestore) await envRestore(cfg, hwnd);
   }
 }
 
 async function opGuiClick(cfg, args = {}) {
   if (!Number.isFinite(args.x) || !Number.isFinite(args.y)) return { ok: false, exitCode: null, text: 'x/y 必填（屏幕坐标，可负）' };
   // 守卫：没有第二块屏时不许直接点用户真实屏幕（这条之前漏了，实战踩过一次）
-  if (!realScreenAllowed(cfg, args)) return noVirtualScreen();
+  if (!(await realScreenAllowed(cfg, args))) return noVirtualScreen();
   const argv = ['-File', guiScriptPath(cfg, 'click-at.ps1'), String(args.x), String(args.y)];
   // 规则：任何鼠标操作都自带窗口激活；不给 hwnd 就只点坐标（会点到当前前台窗口）
   if (args.hwnd) argv.push('-Hwnd', String(args.hwnd));
@@ -349,14 +366,14 @@ async function opGuiClick(cfg, args = {}) {
   if (args.restore === false) argv.push('-Restore:$false');
   // 三级恢复：点之前记住鼠标/焦点/输入法，点完还回去（click-at.ps1 本身只管鼠标）
   const wantRestore = args.restore !== false;
-  if (wantRestore) envSnapshot(cfg);
+  if (wantRestore) await envSnapshot(cfg);
   try {
-    const raw = execFileSync('pwsh', ['-NoProfile', '-NonInteractive', ...argv], { encoding: 'utf8', windowsHide: true, timeout: 30000 });
+    const raw = (await execFileAsync('pwsh', ['-NoProfile', '-NonInteractive', ...argv], { encoding: 'utf8', windowsHide: true, timeout: 30000 })).stdout;
     return { ok: true, exitCode: 0, text: raw.trim() };
   } catch (error) {
     return { ok: false, exitCode: null, text: `点击失败：${error instanceof Error ? error.message : String(error)}` };
   } finally {
-    if (wantRestore) envRestore(cfg, null);
+    if (wantRestore) await envRestore(cfg, null);
   }
 }
 
@@ -366,7 +383,7 @@ async function opGuiClick(cfg, args = {}) {
 async function opGuiType(cfg, args = {}) {
   const text = String(args.text ?? '');
   if (text === '') return { ok: false, exitCode: null, text: 'text 必填' };
-  if (!realScreenAllowed(cfg, args)) return noVirtualScreen();
+  if (!(await realScreenAllowed(cfg, args))) return noVirtualScreen();
   const argv = ['-File', guiScriptPath(cfg, 'type-text.ps1'), text];
   if (args.enter === true) argv.push('-Enter');
   if (args.escapes === true) argv.push('-Escapes');
@@ -374,7 +391,7 @@ async function opGuiType(cfg, args = {}) {
   if (args.coord === 'window') argv.push('-Coord', 'window');
   if (args.restore === false) argv.push('-NoRestore');
   try {
-    const raw = execFileSync('pwsh', ['-NoProfile', '-NonInteractive', ...argv], { encoding: 'utf8', windowsHide: true, timeout: 60000 });
+    const raw = (await execFileAsync('pwsh', ['-NoProfile', '-NonInteractive', ...argv], { encoding: 'utf8', windowsHide: true, timeout: 60000 })).stdout;
     return { ok: true, exitCode: 0, text: raw.trim() };
   } catch (error) {
     return { ok: false, exitCode: null, text: `输入失败：${error instanceof Error ? error.message : String(error)}` };
@@ -388,12 +405,12 @@ async function opGuiType(cfg, args = {}) {
 async function opGuiClose(cfg, args = {}) {
   const hwnd = String(args.hwnd ?? '').trim();
   if (!hwnd) return { ok: false, exitCode: null, text: 'hwnd 必填' };
-  if (!realScreenAllowed(cfg, args)) return noVirtualScreen();
+  if (!(await realScreenAllowed(cfg, args))) return noVirtualScreen();
   const argv = ['-File', guiScriptPath(cfg, 'close-window.ps1'), hwnd];
   if (Number.isFinite(args.graceMs)) argv.push('-GraceMs', String(args.graceMs));
   if (args.force === true) argv.push('-Force');
   try {
-    const raw = execFileSync('pwsh', ['-NoProfile', '-NonInteractive', ...argv], { encoding: 'utf8', windowsHide: true, timeout: 30000 });
+    const raw = (await execFileAsync('pwsh', ['-NoProfile', '-NonInteractive', ...argv], { encoding: 'utf8', windowsHide: true, timeout: 30000 })).stdout;
     return { ok: true, exitCode: 0, text: raw.trim() };
   } catch (error) {
     const out = error && error.stdout ? String(error.stdout).trim() : '';
@@ -404,7 +421,7 @@ async function opGuiClose(cfg, args = {}) {
 async function opGuiVerify(cfg, args = {}) {
   const hwnd = String(args.hwnd ?? '').trim();
   // 审计 H1：这里原来接受任意 PowerShell 文本并交给 Invoke-Expression ⇒ 宿主进程任意代码执行。
-  // 现在只接受「可执行文件 + 参数数组」，由 execFileSync 直接起进程（无 shell、无求值器）。
+  // 现在只接受「可执行文件 + 参数数组」，由 execFile 直接起进程（无 shell、无求值器）。
   const exe = String(args.exe ?? '').trim();
   if (hwnd === '' || exe === '') return { ok: false, exitCode: null, text: 'hwnd 与 exe 都必填（exe 是要在两次截图之间运行的可执行文件）' };
   const argv = ['-File', guiScriptPath(cfg, 'verify-action.ps1'), hwnd, '-Exe', exe];
@@ -412,7 +429,7 @@ async function opGuiVerify(cfg, args = {}) {
   if (Number.isFinite(args.threshold)) argv.push('-Threshold', String(args.threshold));
   if (Number.isFinite(args.settleMs)) argv.push('-SettleMs', String(args.settleMs));
   try {
-    const raw = execFileSync('pwsh', ['-NoProfile', '-NonInteractive', ...argv], { encoding: 'utf8', windowsHide: true, timeout: 90000 });
+    const raw = (await execFileAsync('pwsh', ['-NoProfile', '-NonInteractive', ...argv], { encoding: 'utf8', windowsHide: true, timeout: 90000 })).stdout;
     return { ok: true, exitCode: 0, text: raw.trim() };
   } catch (error) {
     return { ok: false, exitCode: null, text: `校验失败：${error instanceof Error ? error.message : String(error)}` };
@@ -428,7 +445,7 @@ async function opGuiBrowser(cfg, args = {}) {
     if (args[key] !== undefined && args[key] !== '') argv.push('--' + flag, String(args[key]));
   }
   try {
-    const raw = execFileSync(process.execPath, argv, { encoding: 'utf8', windowsHide: true, timeout: 60000 });
+    const raw = (await execFileAsync(process.execPath, argv, { encoding: 'utf8', windowsHide: true, timeout: 60000 })).stdout;
     return { ok: true, exitCode: 0, text: raw.trim() };
   } catch (error) {
     return { ok: false, exitCode: null, text: `CDP 失败：${error instanceof Error ? error.message : String(error)}\n（浏览器要用 --remote-debugging-port 启动；Win10 上可直接用 gui_launch 配 args）` };
@@ -786,10 +803,6 @@ export async function apply(ctx, rawConfig) {
   // DSH 退出/插件卸载时连带清理：留一个孤儿 keeper 等于留一块没人管的假屏
   ctx.effect(() => () => stopKeeper(), 'dsh-gui: vdd keeper lifetime');
 }
-
-
-
-
 
 
 

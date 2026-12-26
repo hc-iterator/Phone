@@ -20,6 +20,48 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { zstdDecompressSync } from 'node:zlib';
 import { DatabaseSync } from 'node:sqlite';
+import { Worker, isMainThread } from 'node:worker_threads';
+
+// ── host ↔ search worker RPC ────────────────────────────────────────────
+// 解压/分词/SQLite 都是同步重活（全量重建可到分钟级），不能在 DSH 主线程跑。
+// 所有工具调用交给常驻 worker；worker 内部仍旧用同步 API，但主事件循环自由。
+let SEARCH_WORKER = null;
+let nextRpcId = 1;
+const pendingRpc = new Map();
+function rejectPending(error) {
+  for (const p of pendingRpc.values()) p.reject(error);
+  pendingRpc.clear();
+}
+function getSearchWorker() {
+  if (SEARCH_WORKER) return SEARCH_WORKER;
+  const w = new Worker(new URL('./search-worker.js', import.meta.url));
+  SEARCH_WORKER = w;
+  w.on('message', (msg) => {
+    const p = pendingRpc.get(msg.id);
+    if (!p) return;
+    pendingRpc.delete(msg.id);
+    if (pendingRpc.size === 0) w.unref();
+    if (msg.ok) p.resolve(msg.result); else p.reject(new Error(msg.error || 'search worker error'));
+  });
+  w.on('error', (err) => {
+    if (SEARCH_WORKER === w) SEARCH_WORKER = null;
+    rejectPending(err instanceof Error ? err : new Error(String(err)));
+  });
+  w.on('exit', (code) => {
+    if (SEARCH_WORKER === w) { SEARCH_WORKER = null; rejectPending(new Error('search worker exited ' + code)); }
+  });
+  w.unref();
+  return w;
+}
+function callSearchWorker(op, args = {}) {
+  const w = getSearchWorker();
+  w.ref();
+  return new Promise((resolve, reject) => {
+    const id = nextRpcId++;
+    pendingRpc.set(id, { resolve, reject });
+    w.postMessage({ id, op, args });
+  });
+}
 
 const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
 const TEXT_CAP = 2000;         // 单条消息最多索引多少字（BPE 是主要耗时，压小最有效）
@@ -354,7 +396,7 @@ function buildToolDefinitions() {
           limit: { type: 'number', description: 'Max results; default 10, max 50.' },
         },
       },
-      (a) => opSearch(null, a),
+      (a) => callSearchWorker('search', a),
     ),
     tool(
       'search_reindex',
@@ -366,13 +408,13 @@ function buildToolDefinitions() {
           maxFiles: { type: 'number', description: 'Only index the first N session files (debugging); omit for all.' },
         },
       },
-      (a) => opReindex(null, a),
+      (a) => callSearchWorker('reindex', a),
     ),
     tool(
       'search_stats',
       'Show index statistics (sessions, messages, postings, file size).',
       { type: 'object', additionalProperties: false, properties: {} },
-      () => opStats(),
+      () => callSearchWorker('stats'),
     ),
   ];
 }
@@ -384,9 +426,11 @@ export async function apply(ctx) {
     ctx.effect(() => ctx.tools.register(definition), `dsh-search: ${definition.name}`);
   }
 }
+/** worker 入口用；主线程 tool 走 callSearchWorker，不直接调同步重活。 */
+export const __ops = { search: opSearch, reindex: opReindex, stats: opStats };
 // ── 命令行冒烟测试：node index.js --smoke [N] ────────────────────────────────
 // 不用重启 DSH 就能验证"解码 + 分词 + 建索引 + 检索"这条链。
-if (process.argv[1] && process.argv[1].endsWith('index.js') && process.argv.includes('--smoke')) {
+if (isMainThread && process.argv[1] && process.argv[1].endsWith('index.js') && process.argv.includes('--smoke')) {
   const n = Number(process.argv[process.argv.indexOf('--smoke') + 1]) || 3;
   const db = openDb();
   try {
@@ -406,7 +450,7 @@ if (process.argv[1] && process.argv[1].endsWith('index.js') && process.argv.incl
   } finally { db.close(); }
 }
 // ── 全量索引：node index.js --index ─────────────────────────────────────────
-if (process.argv[1] && process.argv[1].endsWith('index.js') && process.argv.includes('--index')) {
+if (isMainThread && process.argv[1] && process.argv[1].endsWith('index.js') && process.argv.includes('--index')) {
   const db = openDb();
   const started = Date.now();
   try {
@@ -427,7 +471,7 @@ if (process.argv[1] && process.argv[1].endsWith('index.js') && process.argv.incl
   } finally { db.close(); }
 }
 // ── 查询 CLI（测试/排错用）：node index.js --search "关键词" ────────────────
-if (process.argv[1] && process.argv[1].endsWith('index.js') && process.argv.includes('--search')) {
+if (isMainThread && process.argv[1] && process.argv[1].endsWith('index.js') && process.argv.includes('--search')) {
   const q = process.argv[process.argv.indexOf('--search') + 1] ?? '';
   const db = openDb();
   try {

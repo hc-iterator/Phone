@@ -27,9 +27,11 @@
  */
 
 import * as fs from 'node:fs';
+import fsp from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { zstdDecompressSync } from 'node:zlib';
+import { zstdDecompress } from 'node:zlib';
+import { promisify } from 'node:util';
 
 export const name = '@local/dsh-blank-reaper';
 
@@ -135,17 +137,25 @@ function hasId(setLike, id) {
 }
 
 // ── 空草稿判定（照抄 dsh-session-gc 的 inspectSession，另多解出会话头）───────
+const inspectCache = new Map(); // file -> { mtimeMs, size, result }
+const zstdDecompressAsync = promisify(zstdDecompress);
 /**
  * 解一个会话文件。
  * @returns {{hasWork: boolean, badFrames: number, events: number, header: object|null, tooBig: boolean}|null}
  *   读不到返回 null（一律不动）。
  */
-function inspectSession(file) {
-  let buf;
-  try { buf = fs.readFileSync(file); } catch { return null; }
-  if (buf.length > ALWAYS_NOT_EMPTY_BYTES) {
-    return { hasWork: true, badFrames: 0, events: 0, header: null, tooBig: true };
+async function inspectSession(file) {
+  let st;
+  try { st = await fsp.stat(file); } catch { return null; }
+  // 先 stat 判大小：超过上限的文件一个字节都不读（旧实现先 readFileSync 再判长度，
+  // 把 253 MB 的超限日志也整份读进了内存）。
+  if (st.size > ALWAYS_NOT_EMPTY_BYTES) {
+    return { hasWork: true, badFrames: 0, events: 0, header: null, tooBig: true, mtimeMs: st.mtimeMs };
   }
+  const cached = inspectCache.get(file);
+  if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) return cached.result;
+  let buf;
+  try { buf = await fsp.readFile(file); } catch { return null; }
   let i = 0;
   let firstLine = true;
   let header = null;
@@ -154,7 +164,7 @@ function inspectSession(file) {
   let hasWork = false;
   while ((i = buf.indexOf(ZSTD_MAGIC, i)) !== -1) {
     let text = '';
-    try { text = zstdDecompressSync(buf.subarray(i)).toString('utf8'); }
+    try { text = (await zstdDecompressAsync(buf.subarray(i))).toString('utf8'); }
     catch { badFrames++; i += ZSTD_MAGIC.length; continue; }
     for (const line of text.split('\n')) {
       if (!line) continue;
@@ -169,15 +179,18 @@ function inspectSession(file) {
     if (hasWork) break; // 已经确定有对话，不必再解后面的帧（大会话省时间）
     i += ZSTD_MAGIC.length;
   }
-  return { hasWork, badFrames, events, header, tooBig: false };
+  const result = { hasWork, badFrames, events, header, tooBig: false, mtimeMs: st.mtimeMs };
+  if (inspectCache.size > 4096) inspectCache.clear();
+  inspectCache.set(file, { mtimeMs: st.mtimeMs, size: st.size, result });
+  return result;
 }
 
 /** 会话目录里的日志文件名（v4 为主，兼容其它版本）。 */
-function findSessionFile(dir) {
+async function findSessionFile(dir) {
   const preferred = path.join(dir, 'session.v4.jsonl.zstd');
-  try { if (fs.statSync(preferred).isFile()) return preferred; } catch { /* 继续找 */ }
+  try { if ((await fsp.stat(preferred)).isFile()) return preferred; } catch { /* 继续找 */ }
   let names = [];
-  try { names = fs.readdirSync(dir); } catch { return null; }
+  try { names = await fsp.readdir(dir); } catch { return null; }
   const hit = names
     .filter((n) => /^session\.v\d+\.jsonl\.zstd$/.test(n))
     .sort()
@@ -189,24 +202,24 @@ function findSessionFile(dir) {
  * 清点一个工作区目录下的空草稿。
  * @returns {Array<{id, dir, file, mtime, createdAt, workspace}>}
  */
-function listEmptyDrafts(bucketDir, bucketName) {
+async function listEmptyDrafts(bucketDir, bucketName) {
   let entries = [];
-  try { entries = fs.readdirSync(bucketDir, { withFileTypes: true }); } catch { return []; }
+  try { entries = await fsp.readdir(bucketDir, { withFileTypes: true }); } catch { return []; }
   const found = [];
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
     const dir = path.join(bucketDir, entry.name);
-    const file = findSessionFile(dir);
+    const file = await findSessionFile(dir);
     if (!file) continue;
-    const info = inspectSession(file);
+    const info = await inspectSession(file);
     if (!info) continue;
     if (info.badFrames > 0) continue;   // 解不开的一律当"可疑"，绝不动
     if (info.hasWork) continue;         // 有 user/assistant/turn ⇒ 有对话，绝不动
     if (!info.header) continue;         // 读不出会话头 ⇒ 不动（保守）
     if (info.header.origin === 'subagent') continue;      // 子代理会话不归这里管
     if (info.header.parentSession) continue;              // fork 出来的会话不碰
-    let mtime = 0;
-    try { mtime = fs.statSync(file).mtimeMs; } catch { continue; }
+    const mtime = Number(info.mtimeMs) || 0;
+    if (!mtime) continue;
     const createdAt = Number(info.header.createdAt);
     found.push({
       id: entry.name,
@@ -222,9 +235,9 @@ function listEmptyDrafts(bucketDir, bucketName) {
 }
 
 /** 列出磁盘上所有工作区目录。 */
-function listBuckets() {
+async function listBuckets() {
   let entries = [];
-  try { entries = fs.readdirSync(sessionsRoot(), { withFileTypes: true }); } catch { return []; }
+  try { entries = await fsp.readdir(sessionsRoot(), { withFileTypes: true }); } catch { return []; }
   return entries
     .filter((e) => e.isDirectory())
     .map((e) => ({ name: e.name, dir: path.join(sessionsRoot(), e.name) }));
@@ -397,9 +410,9 @@ async function sweep(ctx, cfg, opts = {}) {
     const bin = new Set(Object.keys((loadTrashStore() || {}).entries || {}));
     let budget = Number.isFinite(opts.maxReaps) ? Number(opts.maxReaps) : cfg.maxReapsPerSweep;
 
-    for (const bucket of listBuckets()) {
+    for (const bucket of await listBuckets()) {
       report.scanned++;
-      const empties = listEmptyDrafts(bucket.dir, bucket.name);
+      const empties = await listEmptyDrafts(bucket.dir, bucket.name);
       if (!empties.length) continue;
       report.emptyDrafts += empties.length;
 
@@ -645,3 +658,6 @@ if (process.argv[1] && /dsh-blank-reaper[\\/]index\.js$/.test(process.argv[1])) 
     console.log(describeReport(report, cfg));
   }
 }
+
+/** 自测 / 基准入口（不影响插件加载）。 */
+export const _internals = { sweep, inspectSession, listEmptyDrafts, listBuckets };

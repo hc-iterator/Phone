@@ -19,11 +19,19 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { zstdDecompressSync } from 'node:zlib';
+import { zstdDecompress } from 'node:zlib';
 
 const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
 const DEFAULT_MIN_AGE_HOURS = 6;
 const SENSE_EVENTS = ['"user/message"', '"assistant/message"', '"turn/start"'];
+
+/** 异步解压一帧 zstd。zstdDecompress 的回调版本把解压放在 libuv 线程池里跑，
+ *  不像 zstdDecompressSync 那样把整个 DSH 主线程钉死。 */
+function zstdDecompressAsync(buf) {
+  return new Promise((resolve, reject) => {
+    zstdDecompress(buf, (error, out) => (error ? reject(error) : resolve(out)));
+  });
+}
 
 const OUTPUT_SCHEMA = {
   type: 'object',
@@ -44,10 +52,11 @@ function trashRoot() {
   return path.join(dshHome(), 'trash', 'session-gc');
 }
 
-/** 解一个会话文件，返回 {events, hasWork, badFrames}。读不到返回 null。 */
-function inspectSession(file) {
+/** 解一个会话文件，返回 {events, hasWork, badFrames}。读不到返回 null。
+ *  逐帧 await：每帧解压之间都让出事件循环，不再整份文件一口气同步解完。 */
+async function inspectSession(file) {
   let buf;
-  try { buf = fs.readFileSync(file); } catch { return null; }
+  try { buf = await fs.promises.readFile(file); } catch { return null; }
   let i = 0;
   let sawHeader = false;
   let events = 0;
@@ -55,7 +64,7 @@ function inspectSession(file) {
   let hasWork = false;
   while ((i = buf.indexOf(ZSTD_MAGIC, i)) !== -1) {
     let text = '';
-    try { text = zstdDecompressSync(buf.subarray(i)).toString('utf8'); } catch { badFrames++; i += ZSTD_MAGIC.length; continue; }
+    try { text = (await zstdDecompressAsync(buf.subarray(i))).toString('utf8'); } catch { badFrames++; i += ZSTD_MAGIC.length; continue; }
     for (const line of text.split('\n')) {
       if (!line) continue;
       events++;
@@ -67,38 +76,39 @@ function inspectSession(file) {
   return { events, hasWork, badFrames };
 }
 
-/** 扫描候选：空草稿 + 足够老 + 不是当前会话。 */
-function scanCandidates({ minAgeHours = DEFAULT_MIN_AGE_HOURS, currentSessionId = '' } = {}) {
+/** 扫描候选：空草稿 + 足够老 + 不是当前会话。全程 async：目录/文件读与 zstd 解压
+ *  都在等待时让出主线程；逐个文件顺序处理，不并发拉起 278 份解压。 */
+async function scanCandidates({ minAgeHours = DEFAULT_MIN_AGE_HOURS, currentSessionId = '' } = {}) {
   const root = sessionsRoot();
   const cutoff = Date.now() - minAgeHours * 3600000;
   const candidates = [];
   const stats = { total: 0, withWork: 0, empty: 0, emptyFresh: 0, badFrames: 0, missing: 0 };
   let wsDirs = [];
-  try { wsDirs = fs.readdirSync(root, { withFileTypes: true }); } catch { return { candidates, stats }; }
+  try { wsDirs = await fs.promises.readdir(root, { withFileTypes: true }); } catch { return { candidates, stats }; }
 
   for (const ws of wsDirs) {
     if (!ws.isDirectory()) continue;
     let entries = [];
-    try { entries = fs.readdirSync(path.join(root, ws.name), { withFileTypes: true }); } catch { continue; }
+    try { entries = await fs.promises.readdir(path.join(root, ws.name), { withFileTypes: true }); } catch { continue; }
     for (const s of entries) {
       if (!s.isDirectory()) continue;
       const dir = path.join(root, ws.name, s.name);
       const file = path.join(dir, 'session.v4.jsonl.zstd');
-      if (!fs.existsSync(file)) { stats.missing++; continue; }
+      try { await fs.promises.stat(file); } catch { stats.missing++; continue; }
       stats.total++;
       if (s.name === currentSessionId || s.name === 'session-' + currentSessionId) continue;
-      const info = inspectSession(file);
+      const info = await inspectSession(file);
       if (!info) { stats.missing++; continue; }
       if (info.badFrames > 0) { stats.badFrames++; continue; } // 解不开的一律不动
       if (info.hasWork) { stats.withWork++; continue; }
       stats.empty++;
       let mtime = 0;
-      try { mtime = fs.statSync(file).mtimeMs; } catch { continue; }
+      try { mtime = (await fs.promises.stat(file)).mtimeMs; } catch { continue; }
       if (mtime > cutoff) { stats.emptyFresh++; continue; }    // 太新：可能是正在打的草稿
       let bytes = 0;
       try {
-        for (const f of fs.readdirSync(dir)) {
-          try { bytes += fs.statSync(path.join(dir, f)).size; } catch { /* 忽略 */ }
+        for (const f of await fs.promises.readdir(dir)) {
+          try { bytes += (await fs.promises.stat(path.join(dir, f))).size; } catch { /* 忽略 */ }
         }
       } catch { /* 忽略 */ }
       candidates.push({ dir, id: s.name, workspace: ws.name, mtime, bytes });
@@ -135,7 +145,7 @@ function describe({ candidates, stats }, minAgeHours) {
 
 async function opScan(args = {}, sessionId = '') {
   const minAgeHours = Number.isFinite(args.minAgeHours) ? Number(args.minAgeHours) : DEFAULT_MIN_AGE_HOURS;
-  const result = scanCandidates({ minAgeHours, currentSessionId: sessionId });
+  const result = await scanCandidates({ minAgeHours, currentSessionId: sessionId });
   return { ok: true, text: describe(result, minAgeHours) + '\n（只扫描，不动磁盘；要真的清理请调 session_gc_apply 并传 apply:true）' };
 }
 
@@ -144,7 +154,7 @@ async function opApply(args = {}, sessionId = '') {
   const apply = args.apply === true;
   const maxSessions = Number.isFinite(args.maxSessions) ? Math.max(1, Number(args.maxSessions)) : 2000;
 
-  const result = scanCandidates({ minAgeHours, currentSessionId: sessionId });
+  const result = await scanCandidates({ minAgeHours, currentSessionId: sessionId });
   const chosen = result.candidates.slice(0, maxSessions);
 
   if (!apply) {
@@ -154,19 +164,19 @@ async function opApply(args = {}, sessionId = '') {
 
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
   const dest = path.join(trashRoot(), stamp);
-  fs.mkdirSync(dest, { recursive: true });
+  await fs.promises.mkdir(dest, { recursive: true });
 
   let moved = 0;
   const failed = [];
   for (const c of chosen) {
     try {
-      fs.renameSync(c.dir, path.join(dest, c.id));
+      await fs.promises.rename(c.dir, path.join(dest, c.id));
       moved++;
     } catch (error) {
       // 跨卷/占用时退回"复制 + 删除"
       try {
-        fs.cpSync(c.dir, path.join(dest, c.id), { recursive: true });
-        fs.rmSync(c.dir, { recursive: true, force: true });
+        await fs.promises.cp(c.dir, path.join(dest, c.id), { recursive: true });
+        await fs.promises.rm(c.dir, { recursive: true, force: true });
         moved++;
       } catch (error2) {
         failed.push(`${c.id}: ${error2 instanceof Error ? error2.message : String(error2)}`);
@@ -228,28 +238,35 @@ export async function apply(ctx) {
   // 根治要改创建点（需 CDP 定位前端）。在那之前先让积压不滚雪球：
   //   · 只在"积压 ≥ 20 个且都老于 1 小时"时动手（不误伤正在用的）；
   //   · 删除 = 移到回收站，可恢复；失败不影响主流程。
-  try {
-    const scan = scanCandidates({ minAgeHours: 1, currentSessionId: '' });
-    if (scan.candidates.length >= 20) {
-      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-      const dest = path.join(trashRoot(), stamp);
-      fs.mkdirSync(dest, { recursive: true });
-      let moved = 0;
-      for (const c of scan.candidates.slice(0, 500)) {
-        try { fs.renameSync(c.dir, path.join(dest, c.id)); moved++; } catch { /* 单个失败无妨 */ }
+  // 启动自愈不能再堵在 apply() 的调用栈里同步扫全量日志（旧版实测 13.6 s）。
+  // 延后 2 秒、并且只在 async 扫描/移动真正 await 时用线程池；apply 立即返回。
+  const selfHeal = async () => {
+    try {
+      const scan = await scanCandidates({ minAgeHours: 1, currentSessionId: '' });
+      if (scan.candidates.length >= 20) {
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+        const dest = path.join(trashRoot(), stamp);
+        await fs.promises.mkdir(dest, { recursive: true });
+        let moved = 0;
+        for (const c of scan.candidates.slice(0, 500)) {
+          try { await fs.promises.rename(c.dir, path.join(dest, c.id)); moved++; } catch { /* 单个失败无妨 */ }
+        }
+        if (moved > 0) console.log(`[dsh-session-gc] 启动自愈：清理 ${moved} 个空草稿 → ${dest}`);
       }
-      if (moved > 0) console.log(`[dsh-session-gc] 启动自愈：清理 ${moved} 个空草稿 → ${dest}`);
+    } catch (error) {
+      console.log(`[dsh-session-gc] 启动自愈跳过：${error instanceof Error ? error.message : String(error)}`);
     }
-  } catch (error) {
-    console.log(`[dsh-session-gc] 启动自愈跳过：${error instanceof Error ? error.message : String(error)}`);
-  }
+  };
+  const timer = setTimeout(() => { void selfHeal(); }, 2000);
+  if (typeof timer.unref === 'function') timer.unref();
+  ctx.effect(() => () => clearTimeout(timer), 'dsh-session-gc: startup self-heal timer');
 }
 
 // ── 命令行：node index.js --scan [小时] / --apply [小时] ─────────────────────
 if (process.argv[1] && process.argv[1].endsWith('index.js')) {
   if (process.argv.includes('--scan')) {
     const hours = Number(process.argv[process.argv.indexOf('--scan') + 1]) || DEFAULT_MIN_AGE_HOURS;
-    const r = scanCandidates({ minAgeHours: hours });
+    const r = await scanCandidates({ minAgeHours: hours });
     console.log(describe(r, hours));
   } else if (process.argv.includes('--apply')) {
     const hours = Number(process.argv[process.argv.indexOf('--apply') + 1]) || DEFAULT_MIN_AGE_HOURS;

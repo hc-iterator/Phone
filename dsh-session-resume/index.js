@@ -25,7 +25,7 @@ import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { zstdDecompressSync } from 'node:zlib';
+import { zstdDecompress, zstdDecompressSync } from 'node:zlib';
 
 export const name = '@local/dsh-session-resume';
 
@@ -172,8 +172,15 @@ export function collectRunning(agents, now = new Date()) {
 // 会话日志是多帧 zstd（追加写入）；标题只认 session/title 事件。
 const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
 
-/** 找出某会话的日志文件；找不到返回 null。 */
-export function findSessionFile(sessionId) {
+/** 异步解压一帧 zstd。回调版本在线程池里跑，不占 DSH 主事件循环。 */
+function zstdDecompressAsync(buf) {
+  return new Promise((resolve, reject) => {
+    zstdDecompress(buf, (error, out) => (error ? reject(error) : resolve(out)));
+  });
+}
+
+// ── 同步版：只给退出钩子的 saveSnapshot 用（进程正在退出；心跳不用它） ──
+function findSessionFileSync(sessionId) {
   const root = path.join(dshHome(), 'sessions');
   const raw = String(sessionId || '');
   if (!raw) return null;
@@ -191,20 +198,7 @@ export function findSessionFile(sessionId) {
   return null;
 }
 
-/** 折叠一段事件里的标题：最后一条 session/title 胜出。 */
-function foldTitle(events, fallback) {
-  let title = fallback;
-  for (const e of events) {
-    if (e && e.type === 'session/title' && e.data && typeof e.data.title === 'string') title = e.data.title;
-  }
-  return title;
-}
-
-/**
- * 从会话日志尾部若干帧里读标题；读不到返回 null。
- * 只从后往前扫——标题很少变，一旦命中就是最后一条。
- */
-export function readTitleFromFile(file) {
+function readTitleFromFileSync(file) {
   let buf;
   try { buf = fs.readFileSync(file); } catch { return null; }
   const offsets = [];
@@ -225,12 +219,7 @@ export function readTitleFromFile(file) {
   return title;
 }
 
-/**
- * 优先从投影缓存取标题（一次 JSON 读，最快也最准）：
- *   %DSH_HOME%\storages\session_projcache\sessions\<id>.json
- * 该目录两种文件名都见过（带 / 不带 `session-` 前缀），都试。
- */
-export function titleFromProjCache(sessionId) {
+function titleFromProjCacheSync(sessionId) {
   const raw = String(sessionId || '');
   if (!raw) return null;
   const bare = raw.replace(/^session-/, '');
@@ -245,15 +234,100 @@ export function titleFromProjCache(sessionId) {
   return null;
 }
 
-/** 读某会话标题：先投影缓存，再退回日志扫描；都没有返回 null。 */
-export function sessionTitle(sessionId) {
+function sessionTitleSync(sessionId) {
   try {
-    const cached = titleFromProjCache(sessionId);
+    const cached = titleFromProjCacheSync(sessionId);
     if (cached) return cached;
   } catch {}
   try {
-    const file = findSessionFile(sessionId);
-    return file ? readTitleFromFile(file) : null;
+    const file = findSessionFileSync(sessionId);
+    return file ? readTitleFromFileSync(file) : null;
+  } catch { return null; }
+}
+
+// ── 异步版：心跳用（每 30 秒一次，绝不能在主线程整读/同步解压会话日志） ──
+/** 找出某会话的日志文件；找不到返回 null。 */
+export async function findSessionFile(sessionId) {
+  const root = path.join(dshHome(), 'sessions');
+  const raw = String(sessionId || '');
+  if (!raw) return null;
+  const bare = raw.replace(/^session-/, '');
+  const names = [`session-${bare}`, raw];
+  let wss = [];
+  try { wss = await fs.promises.readdir(root, { withFileTypes: true }); } catch { return null; }
+  for (const ws of wss) {
+    if (!ws.isDirectory()) continue;
+    for (const n of names) {
+      const file = path.join(root, ws.name, n, 'session.v4.jsonl.zstd');
+      try { if ((await fs.promises.stat(file)).isFile()) return file; } catch {}
+    }
+  }
+  return null;
+}
+
+/** 折叠一段事件里的标题：最后一条 session/title 胜出。 */
+function foldTitle(events, fallback) {
+  let title = fallback;
+  for (const e of events) {
+    if (e && e.type === 'session/title' && e.data && typeof e.data.title === 'string') title = e.data.title;
+  }
+  return title;
+}
+
+/**
+ * 从会话日志尾部若干帧里读标题；读不到返回 null。
+ * 只从后往前扫——标题很少变，一旦命中就是最后一条。逐帧 await zstd 线程池解压。
+ */
+export async function readTitleFromFile(file) {
+  let buf;
+  try { buf = await fs.promises.readFile(file); } catch { return null; }
+  const offsets = [];
+  let i = 0;
+  while ((i = buf.indexOf(ZSTD_MAGIC, i)) !== -1) { offsets.push(i); i += ZSTD_MAGIC.length; }
+  let title = null;
+  for (let k = offsets.length - 1; k >= 0; k -= 1) {
+    let text = '';
+    try { text = (await zstdDecompressAsync(buf.subarray(offsets[k]))).toString('utf8'); } catch { continue; }
+    const events = [];
+    for (const line of text.split('\n')) {
+      if (!line) continue;
+      try { events.push(JSON.parse(line)); } catch {}
+    }
+    title = foldTitle(events, title);
+    if (title) break;
+  }
+  return title;
+}
+
+/**
+ * 优先从投影缓存取标题（一次 JSON 读，最快也最准）：
+ *   %DSH_HOME%\storages\session_projcache\sessions\<id>.json
+ * 该目录两种文件名都见过（带 / 不带 `session-` 前缀），都试。
+ */
+export async function titleFromProjCache(sessionId) {
+  const raw = String(sessionId || '');
+  if (!raw) return null;
+  const bare = raw.replace(/^session-/, '');
+  const dir = path.join(dshHome(), 'storages', 'session_projcache', 'sessions');
+  for (const name of [`session-${bare}.json`, `${bare}.json`, `${raw}.json`]) {
+    try {
+      const j = JSON.parse(await fs.promises.readFile(path.join(dir, name), 'utf8'));
+      const v = j && j.record && j.record.rows && j.record.rows.title && j.record.rows.title.val;
+      if (typeof v === 'string' && v) return v;
+    } catch {}
+  }
+  return null;
+}
+
+/** 读某会话标题：先投影缓存，再退回日志扫描；都没有返回 null。 */
+export async function sessionTitle(sessionId) {
+  try {
+    const cached = await titleFromProjCache(sessionId);
+    if (cached) return cached;
+  } catch {}
+  try {
+    const file = await findSessionFile(sessionId);
+    return file ? await readTitleFromFile(file) : null;
   } catch { return null; }
 }
 
@@ -270,6 +344,34 @@ export function writeJsonAtomic(file, value) {
     try { fs.unlinkSync(tmp); } catch {}
     throw e;
   }
+}
+
+/** 异步版 readStateFile（心跳用）：不让 30 秒一次的检查同步读盘。 */
+async function readStateFileAsync(file = statePath()) {
+  try {
+    const j = JSON.parse(await fs.promises.readFile(file, 'utf8'));
+    if (!j || !Array.isArray(j.sessions)) return null;
+    return j;
+  } catch { return null; }
+}
+
+/** 异步版 writeJsonAtomic（心跳用）：目录创建/写入/改名/兜底覆盖都不占主线程。 */
+async function writeJsonAtomicAsync(file, value) {
+  await fs.promises.mkdir(path.dirname(file), { recursive: true });
+  const tmp = `${file}.tmp-${process.pid}`;
+  await fs.promises.writeFile(tmp, JSON.stringify(value, null, 2), 'utf8');
+  try {
+    await fs.promises.rename(tmp, file);
+  } catch (e) {
+    // Windows 上目标被占用时 rename 会失败：退一步直接覆盖写。
+    try { await fs.promises.writeFile(file, JSON.stringify(value, null, 2), 'utf8'); } catch {}
+    try { await fs.promises.unlink(tmp); } catch {}
+    throw e;
+  }
+}
+
+async function existsAsync(file) {
+  try { await fs.promises.access(file); return true; } catch { return false; }
 }
 
 /** 读 state.json；不存在/损坏返回 null。 */
@@ -295,7 +397,7 @@ export function saveSnapshot(agents, reason = 'exit', now = new Date()) {
     log(`[${reason}] 没有 running 会话，state.json 保持不动`);
     return { written: false, count: 0, path: statePath() };
   }
-  for (const item of running) item.title = sessionTitle(item.id);
+  for (const item of running) item.title = sessionTitleSync(item.id);
   const state = { savedAt: now.toISOString(), reason, sessions: running };
   try {
     writeJsonAtomic(statePath(), state);
@@ -520,17 +622,17 @@ export function cleanExpiredState(file = statePath(), now = Date.now()) {
  * 一次心跳：有 running 就写快照（内容不变则跳过）；没有 running 就清掉旧快照。
  * @returns {{written:boolean, reason:'changed'|'unchanged'|'idle'|'error', count:number}}
  */
-export function heartbeatTick(agents, now = new Date()) {
+export async function heartbeatTick(agents, now = new Date()) {
   try {
     const running = collectRunning(agents, now);
     if (running.length === 0) {
       lastHeartbeatFingerprint = null;
       try {
-        if (fs.existsSync(statePath())) {
+        if (await existsAsync(statePath())) {
           // 只清自己写的快照；退出钩子/恢复失败留下的条目要保留，不能一起抹掉。
-          const prev = readStateFile();
+          const prev = await readStateFileAsync();
           if (prev && prev.reason === 'heartbeat') {
-            fs.unlinkSync(statePath());
+            await fs.promises.unlink(statePath());
             log('心跳：没有 running 会话，清掉旧快照（避免重启后误唤醒空闲会话）');
           } else if (prev) {
             log('心跳：没有 running，但快照不是心跳写的（待恢复/失败条目），保留');
@@ -541,12 +643,12 @@ export function heartbeatTick(agents, now = new Date()) {
       }
       return { written: false, reason: 'idle', count: 0 };
     }
-    for (const item of running) item.title = sessionTitle(item.id);
+    for (const item of running) item.title = await sessionTitle(item.id);
     const fp = fingerprintSessions(running);
-    if (fp === lastHeartbeatFingerprint && fs.existsSync(statePath())) {
+    if (fp === lastHeartbeatFingerprint && await existsAsync(statePath())) {
       return { written: false, reason: 'unchanged', count: running.length };
     }
-    writeJsonAtomic(statePath(), { savedAt: now.toISOString(), reason: 'heartbeat', sessions: running });
+    await writeJsonAtomicAsync(statePath(), { savedAt: now.toISOString(), reason: 'heartbeat', sessions: running });
     lastHeartbeatFingerprint = fp;
     log(`心跳：写入 ${running.length} 个 running 会话`);
     return { written: true, reason: 'changed', count: running.length };
@@ -606,7 +708,13 @@ export function apply(ctx) {
   if (!heartbeatStarted) {
     heartbeatStarted = true;
     ctx.effect(() => {
-      const t = setInterval(() => { heartbeatTick(currentAgents()); }, HEARTBEAT_MS);
+      // 上一轮还没跑完就跳过这一拍，避免 30s 重叠时互相覆盖 state.json。
+      let inFlight = false;
+      const t = setInterval(() => {
+        if (inFlight) return;
+        inFlight = true;
+        Promise.resolve(heartbeatTick(currentAgents())).finally(() => { inFlight = false; });
+      }, HEARTBEAT_MS);
       return () => clearInterval(t);
     }, 'dsh-session-resume: heartbeat');
     log(`心跳已启动（每 ${HEARTBEAT_MS / 1000} 秒一次）`);

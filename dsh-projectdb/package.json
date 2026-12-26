@@ -10,6 +10,7 @@
   },
   "files": [
     "index.js",
+    "db-worker.js",
     "README.md"
   ],
   "dsh": {

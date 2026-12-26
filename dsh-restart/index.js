@@ -27,7 +27,8 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -48,6 +49,7 @@ const VBS = path.join(DIR, 'silent.vbs');
 const LAUNCH_OUT = path.join(DIR, 'launch.out');
 const LAUNCH_ERR = path.join(DIR, 'launch.err');
 const TASK = 'dsh_restart_once';
+const execFileAsync = promisify(execFile);
 
 const WAIT_BLOCK_MS = 3 * 60_000;
 const NUDGE_MS = 5 * 60_000;
@@ -318,35 +320,35 @@ const VBS_TEXT = [
   'sh.Run """' + PWSH + '"" -NoProfile -ExecutionPolicy Bypass -File ""' + DOER + '""", 0, False',
 ].join('\r\n');
 
-function scheduleRestart() {
+async function scheduleRestart() {
   ensureDir();
   try {
-    fs.writeFileSync(DOER, DOER_PS1, 'utf8');
-    fs.writeFileSync(VBS, VBS_TEXT, 'utf8');
+    await fs.promises.writeFile(DOER, DOER_PS1, 'utf8');
+    await fs.promises.writeFile(VBS, VBS_TEXT, 'utf8');
   } catch (e) {
     return { ok: false, error: '写入重启脚本失败：' + e.message };
   }
-  try { execFileSync('schtasks', ['/delete', '/tn', TASK, '/f'], { encoding: 'utf8', timeout: 20000, windowsHide: true }); } catch {}
+  try { await execFileAsync('schtasks', ['/delete', '/tn', TASK, '/f'], { encoding: 'utf8', timeout: 20000, windowsHide: true }); } catch {}
   try {
     // 只排到 2099（永不自触发），紧接着 /run 一次，doer 跑完自删 ⇒ 结构上不可能出现第二次。
-    execFileSync('schtasks', ['/create', '/tn', TASK, '/tr', 'wscript.exe //B //Nologo ' + VBS,
+    await execFileAsync('schtasks', ['/create', '/tn', TASK, '/tr', 'wscript.exe //B //Nologo ' + VBS,
       '/sc', 'once', '/sd', '2099/12/31', '/st', '23:59', '/f'], { encoding: 'utf8', timeout: 20000, windowsHide: true });
     // 2026-11-15 实测：schtasks 建出来的任务默认 DisallowStartIfOnBatteries=true，
     // 笔记本一旦在电池供电，任务就一直 Queued、永远不执行 —— 用户看到的是"点了重启，一次都没重启"。
     // 这里把两条电池限制关掉（尽力而为：失败不阻断，后面还有 /run）。
     try {
-      execFileSync(PWSH, ['-NoProfile', '-NonInteractive', '-Command',
+      await execFileAsync(PWSH, ['-NoProfile', '-NonInteractive', '-Command',
         "$s=(Get-ScheduledTask -TaskName '" + TASK + "').Settings;" +
         '$s.DisallowStartIfOnBatteries=$false;$s.StopIfGoingOnBatteries=$false;' +
         "Set-ScheduledTask -TaskName '" + TASK + "' -Settings $s | Out-Null"], { encoding: 'utf8', timeout: 20000, windowsHide: true });
       log('battery restrictions cleared');
     } catch (e) { log('clear battery restrictions failed: ' + (e && e.message ? e.message : String(e))); }
-    execFileSync('schtasks', ['/run', '/tn', TASK], { encoding: 'utf8', timeout: 20000, windowsHide: true });
+    await execFileAsync('schtasks', ['/run', '/tn', TASK], { encoding: 'utf8', timeout: 20000, windowsHide: true });
     log('scheduled: schtasks 2099 + run once');
     return { ok: true };
   } catch (e) {
     try {
-      execFileSync('wscript.exe', ['//B', '//Nologo', VBS], { timeout: 20000, windowsHide: true, stdio: 'ignore' });
+      await execFileAsync('wscript.exe', ['//B', '//Nologo', VBS], { timeout: 20000, windowsHide: true, stdio: 'ignore' });
       log('scheduled: direct wscript fallback (' + (e && e.message) + ')');
       return { ok: true, fallback: true };
     } catch (e2) {
@@ -802,7 +804,7 @@ export function apply(ctx) {
       pendingNotify: st.targets.concat(st.requester).filter((id) => id && id !== approvalSession()),
     });
       writeState(next);
-      const r = scheduleRestart();
+      const r = await scheduleRestart();
       if (!r.ok) {
         writeState(Object.assign({}, st, { tokenUsed: false, phase: 'approved' }));
         try { audit.noteCommit({ by: caller0, ok: false, detail: r.error }); } catch { /* ignore */ }
@@ -829,7 +831,7 @@ export function apply(ctx) {
     },
     async execute(args) {
       const days = Number(args && args.days) > 0 ? Math.min(30, Number(args.days)) : 3;
-      const recs = audit.read(days);
+      const recs = await audit.read(days);
       const boots = recs.filter((r) => r.kind === 'boot');
       const reqs = recs.filter((r) => r.kind === 'request');
       const commits = recs.filter((r) => r.kind === 'commit');
@@ -993,7 +995,7 @@ export function apply(ctx) {
           name: 'restartdsh',
           description: '立即重启 DSH（仅用户；不走表决，无延时）',
           handler: async () => {
-            const r = scheduleRestart();
+            const r = await scheduleRestart();
             return r.ok ? { kind: 'success', text: '已排定重启（无延时）。约 20 秒后回来。' }
                         : { kind: 'error', text: r.error };
           },
@@ -1002,7 +1004,6 @@ export function apply(ctx) {
     });
   } catch (e) { log('inject commands failed: ' + (e && e.message)); }
 }
-
 
 
 

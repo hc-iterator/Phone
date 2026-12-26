@@ -16,8 +16,9 @@
  * 所有子进程 windowsHide:true（不弹窗），超时后杀整棵进程树。
  */
 
-import { execFileSync, spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { promises as fsp } from 'node:fs';
 import {
   appendFileSync,
   closeSync,
@@ -37,7 +38,10 @@ import {
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { currentGate, gates, createGate, pausableTimeout } from './pause-core.js';
+
+const execFileAsync = promisify(execFile);
 
 export const name = 'dsh-picophone';
 export const inject = ['tools'];
@@ -171,7 +175,7 @@ const DEFAULTS = {
 // 而它们都躺在 ~\.pico-sdk 与 VS 安装目录下 ⇒ 在这里补上，否则 pico_exec 会 ENOENT。
 let toolPathPrefix = '';
 
-function discoverToolDirs(cfg) {
+async function discoverToolDirs(cfg) {
   const home = process.env.USERPROFILE || process.env.HOME || '';
   const sdk = path.join(home, '.pico-sdk');
   const dirs = [];
@@ -211,11 +215,11 @@ function discoverToolDirs(cfg) {
   push(installer);
   // MSBuild 自己不在 PATH 上，问 vswhere 要 VS 安装路径再拼出来
   try {
-    const vsPath = execFileSync(path.join(installer, 'vswhere.exe'), ['-latest', '-property', 'installationPath'], {
+    const vsPath = (await execFileAsync(path.join(installer, 'vswhere.exe'), ['-latest', '-property', 'installationPath'], {
       encoding: 'utf8',
       windowsHide: true,
       timeout: 20000,
-    }).trim();
+    })).stdout.trim();
     if (vsPath) push(path.join(vsPath, 'MSBuild', 'Current', 'Bin'));
   } catch {
     /* 没有 vswhere 就算了，msbuild 会以 ENOENT 如实报出来 */
@@ -257,7 +261,7 @@ function warnDerivedPath(label, resolved, cfg) {
   return text;
 }
 
-function resolveConfig(raw) {
+async function resolveConfig(raw) {
   const given = raw && typeof raw === 'object' ? raw : {};
   const cfg = { ...DEFAULTS, ...given };
   cfg.root = path.resolve(String(cfg.root));
@@ -276,7 +280,7 @@ function resolveConfig(raw) {
   cfg.devices = { ...DEFAULTS.devices, ...(given.devices ?? {}) };
   cfg.allowExec = Array.isArray(cfg.allowExec) ? cfg.allowExec.map((s) => String(s).toLowerCase()) : DEFAULTS.allowExec;
   const extra = Array.isArray(cfg.extraPath) ? cfg.extraPath.map((s) => String(s)) : [];
-  toolPathPrefix = [...extra, ...discoverToolDirs(cfg)].join(path.delimiter);
+  toolPathPrefix = [...extra, ...(await discoverToolDirs(cfg))].join(path.delimiter);
   const dshHome = process.env.DSH_HOME || path.join(process.env.USERPROFILE || '', '.dsh');
   cfg.gitSslCa = cfg.gitSslCa ?? path.join(cfg.root, 'dsh-plugins', '.certs', 'watt-ca.pem');
   cfg.gitTokenFile = cfg.gitTokenFile ?? path.join(dshHome, '.git-token');
@@ -822,14 +826,14 @@ function syncToRuntime(cfg, file) {
   return dst;
 }
 
-/** 递归拷目录（只用已 import 的 fs：readdirSync / mkdirSync / readFileSync / writeFileSync）。 */
-function copyTree(src, dst) {
-  mkdirSync(dst, { recursive: true });
-  for (const entry of readdirSync(src, { withFileTypes: true })) {
+/** 递归拷目录（async：9.45GB 的 tools 树不能在主线程里同步逐文件读写）。 */
+async function copyTree(src, dst) {
+  await fsp.mkdir(dst, { recursive: true });
+  for (const entry of await fsp.readdir(src, { withFileTypes: true })) {
     const s = path.join(src, entry.name);
     const d = path.join(dst, entry.name);
-    if (entry.isDirectory()) copyTree(s, d);
-    else writeFileSync(d, readFileSync(s));
+    if (entry.isDirectory()) await copyTree(s, d);
+    else await fsp.writeFile(d, await fsp.readFile(s));
   }
 }
 
@@ -846,24 +850,24 @@ function treeIsTrusted(cfg) {
  * 只有全部受管指纹一致才允许刷新；否则返回 null（fail-closed）。
  */
 let runtimeTreeKey = '';
-function ensureRuntimeTree(cfg) {
+async function ensureRuntimeTree(cfg) {
   if (!treeIsTrusted(cfg)) return null;
   const rtRepo = path.join(runtimeRoot(cfg), path.relative(path.dirname(path.resolve(cfg.repo)), path.resolve(cfg.repo)));
   const key = trustedScripts(cfg).map((rel) => sha256Of(path.join(cfg.root, rel))).join(':');
   const workerSrc = path.join(PACKAGE_DIR, 'serial-session.ps1');
   const workerDst = runtimePath(cfg, workerSrc);
   if (key === runtimeTreeKey && existsSync(path.join(rtRepo, 'tools')) && existsSync(workerDst)) return rtRepo;
-  mkdirSync(rtRepo, { recursive: true });
-  copyTree(path.join(cfg.repo, 'tools'), path.join(rtRepo, 'tools'));
+  await fsp.mkdir(rtRepo, { recursive: true });
+  await copyTree(path.join(cfg.repo, 'tools'), path.join(rtRepo, 'tools'));
   // 插件自己的会话 worker【不在仓库里】：按同一套映射单独抄一份
   // （否则 pico_console 会报"运行本不可用" —— 2026-10-07 实测踩到）
   if (existsSync(workerSrc)) {
-    mkdirSync(path.dirname(workerDst), { recursive: true });
-    writeFileSync(workerDst, readFileSync(workerSrc));
+    await fsp.mkdir(path.dirname(workerDst), { recursive: true });
+    await fsp.writeFile(workerDst, await fsp.readFile(workerSrc));
   }
   // 给"运行本"留一张说明：这里才是真正被执行的那份；tools\ 只是源码（用户 2026-10-07 要求标记）
   try {
-    writeFileSync(
+    await fsp.writeFile(
       path.join(runtimeRoot(cfg), 'README-这是运行本.md'),
       [
         '# 这是运行本（Pico 文件夹内）',
@@ -885,12 +889,12 @@ function ensureRuntimeTree(cfg) {
 }
 
 /** 拿"该跑的那一份"（运行本树里的同路径文件）。null = 不能跑（fail-closed）。 */
-function resolveRuntimeScript(cfg, file) {
+async function resolveRuntimeScript(cfg, file) {
   const dst = runtimePath(cfg, file);
   // ⚠️ 必须【先用已存在的运行本】：工作区被改脏（比如正在等审判员裁决）是【正常状态】，
   //    不该让全部窗外 op 一起瘫 —— 2026-10-07 实测：改一个受管脚本后连 proc_guard 都不跑了。
   if (existsSync(dst)) return dst;
-  if (!ensureRuntimeTree(cfg)) return null;
+  if (!(await ensureRuntimeTree(cfg))) return null;
   return existsSync(dst) ? dst : null;
 }
 
@@ -1348,7 +1352,7 @@ async function runProjectScript(cfg, scriptPath, args, options = {}) {
       };
     }
     // 【运行本】指纹过了还不够：真正要跑的是 Pico 文件夹里那一份（工作区那份只是源码）。
-    const resolvedRuntime = resolveRuntimeScript(cfg, scriptPath);
+    const resolvedRuntime = await resolveRuntimeScript(cfg, scriptPath);
     if (!resolvedRuntime) {
       return {
         ok: false,
@@ -1391,9 +1395,9 @@ async function runProjectScript(cfg, scriptPath, args, options = {}) {
   });
 }
 
-function tailFile(file, lines, cfg) {
+async function tailFile(file, lines, cfg) {
   try {
-    const text = decodeBuffer(readFileSync(file));
+    const text = decodeBuffer(await fsp.readFile(file));
     const all = text.split(/\r?\n/);
     return clip(all.slice(-lines).join('\n'), cfg.maxOutputChars);
   } catch (error) {
@@ -1564,25 +1568,25 @@ function releaseRigLock(lock) {
 
 // ---------------------------------------------------------------- 固件指纹 / 烧写账本（#2）
 
-function sha16(file) {
+async function sha16(file) {
   try {
-    return createHash('sha256').update(readFileSync(file)).digest('hex').slice(0, 16);
+    return createHash('sha256').update(await fsp.readFile(file)).digest('hex').slice(0, 16);
   } catch {
     return null;
   }
 }
 
-function firmwareFingerprint(file) {
+async function firmwareFingerprint(file) {
   const abs = path.resolve(file);
-  if (!existsSync(abs)) return { path: abs, name: path.basename(abs), exists: false };
-  const st = statSync(abs);
+  try { await fsp.access(abs); } catch { return { path: abs, name: path.basename(abs), exists: false }; }
+  const st = await fsp.stat(abs);
   return {
     path: abs,
     name: path.basename(abs),
     exists: true,
     bytes: st.size,
     mtime: st.mtime.toISOString(),
-    sha256_16: sha16(abs),
+    sha256_16: await sha16(abs),
   };
 }
 
@@ -1594,14 +1598,14 @@ function firmwareFingerprint(file) {
  *   code 0=通过 3=结构不合规 4=读不到
  * 非 .uf2 直接放行（code 0, skipped=true）——.elf/.bin 交给原有流程，不在本断言范围内。
  */
-function assertFirmwareImage(file) {
+async function assertFirmwareImage(file) {
   const abs = path.resolve(file);
   const out = { ok: true, code: 0, file: abs, sha256: '', bytes: 0, blocks: 0, problems: [], skipped: false };
   if (!existsSync(abs)) { out.ok = false; out.code = 4; out.problems.push(`固件不存在: ${abs}`); return out; }
   if (path.extname(abs).toLowerCase() !== '.uf2') { out.skipped = true; return out; }
 
   let buf;
-  try { buf = readFileSync(abs); } catch (e) { out.ok = false; out.code = 4; out.problems.push(`读不到固件: ${String(e && e.message || e)}`); return out; }
+  try { buf = await fsp.readFile(abs); } catch (e) { out.ok = false; out.code = 4; out.problems.push(`读不到固件: ${String(e && e.message || e)}`); return out; }
   out.bytes = buf.length;
   out.sha256 = createHash('sha256').update(buf).digest('hex');
 
@@ -1645,19 +1649,20 @@ function assertFirmwareImage(file) {
   if (out.problems.length > 0) out.ok = false;
   return out;
 }
-function repoStamp(cfg) {
-  const run = (args) => {
+async function repoStamp(cfg) {
+  const run = async (args) => {
     try {
-      return execFileSync('git', [...gitArgsFor(cfg, cfg.repo), ...args], { encoding: 'utf8', windowsHide: true, timeout: 30000 }).trim();
+      const { stdout } = await execFileAsync('git', [...gitArgsFor(cfg, cfg.repo), ...args], { encoding: 'utf8', windowsHide: true, timeout: 30000 });
+      return stdout.trim();
     } catch {
       return '';
     }
   };
   return {
-    branch: run(['rev-parse', '--abbrev-ref', 'HEAD']),
-    head: run(['rev-parse', '--short', 'HEAD']),
-    subject: run(['log', '-1', '--pretty=%s']),
-    dirty: run(['status', '--porcelain']) !== '',
+    branch: await run(['rev-parse', '--abbrev-ref', 'HEAD']),
+    head: await run(['rev-parse', '--short', 'HEAD']),
+    subject: await run(['log', '-1', '--pretty=%s']),
+    dirty: (await run(['status', '--porcelain'])) !== '',
   };
 }
 
@@ -1701,55 +1706,57 @@ function ledgerLine(entry) {
 // ── 第 5 步：构建前后指纹（tainted 兜底，§8）────────────────────────────────
 // 发现构建根下所有 .git（目录或 gitfile）：不进 .git 内部、跳过 node_modules；
 // **不跳过 build 目录**（§9 实测有仓库住在 build 里）。
-function discoverGitRepos(root) {
+async function discoverGitRepos(root) {
   const found = [];
-  const walk = (dir) => {
+  const walk = async (dir) => {
     let entries;
-    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    try { entries = await fsp.readdir(dir, { withFileTypes: true }); } catch { return; }
     for (const ent of entries) {
       if (ent.name === 'node_modules') continue;
       if (ent.name === '.git') { found.push(dir); continue; } // 目录或 gitfile 都算；不进去
-      if (ent.isDirectory()) walk(path.join(dir, ent.name));
+      if (ent.isDirectory()) await walk(path.join(dir, ent.name));
     }
   };
-  walk(root);
+  await walk(root);
   return found;
 }
 
-function gitText(cfg, dir, args) {
-  // 测试缝：受限环境（DSH 沙箱禁管道）可用 cfg.gitExec 注入执行器；生产路径仍是 execFileSync。
+async function gitText(cfg, dir, args) {
+  // 测试缝：受限环境（DSH 沙箱禁管道）可用 cfg.gitExec 注入执行器；生产路径 async execFile。
   if (cfg && typeof cfg.gitExec === 'function') {
-    try { return cfg.gitExec(dir, args); } catch { return null; }
+    try { return await cfg.gitExec(dir, args); } catch { return null; }
   }
   try {
-    return execFileSync('git', [...gitArgsFor(cfg, dir), ...args], { encoding: 'utf8', windowsHide: true, timeout: 30000 });
+    const { stdout } = await execFileAsync('git', [...gitArgsFor(cfg, dir), ...args], { encoding: 'utf8', windowsHide: true, timeout: 30000 });
+    return stdout;
   } catch {
     return null;
   }
 }
 
 /** 构建根指纹：每个仓取 HEAD + status --porcelain -uall 的哈希，再整体哈希。 */
-function fingerprintBuildTree(cfg, root = cfg.repo) {
-  const repos = discoverGitRepos(root).sort();
-  const items = repos.map((dir) => {
-    const head = gitText(cfg, dir, ['rev-parse', 'HEAD']);
-    const status = gitText(cfg, dir, ['status', '--porcelain', '-uall']);
-    return {
+async function fingerprintBuildTree(cfg, root = cfg.repo) {
+  const repos = (await discoverGitRepos(root)).sort();
+  const items = [];
+  for (const dir of repos) {
+    const head = await gitText(cfg, dir, ['rev-parse', 'HEAD']);
+    const status = await gitText(cfg, dir, ['status', '--porcelain', '-uall']);
+    items.push({
       dir,
       head: head === null ? null : head.trim(),
       statusHash: status === null ? null : createHash('sha256').update(status).digest('hex'),
-    };
-  });
+    });
+  }
   const hash = createHash('sha256').update(JSON.stringify(items)).digest('hex');
   return { hash, repos: items };
 }
 
 // 把构建来源写进产物目录，让"板上跑的是哪份"有据可查
-function writeBuildInfo(cfg, dir, target, ctx, fingerprintInfo = null) {
+async function writeBuildInfo(cfg, dir, target, ctx, fingerprintInfo = null) {
   const info = {
     target,
     builtAt: new Date().toISOString(),
-    source: repoStamp(cfg),
+    source: await repoStamp(cfg),
     toolchain: cfg.toolVersions,
     node: process.version,
     session: currentSessionId(ctx),
@@ -1963,7 +1970,7 @@ async function sessionOpen(cfg, args, ctx = {}) {
     }
   }
   // 【运行本】worker 也只跑 Pico 文件夹里那一份
-  const workerRuntime = resolveRuntimeScript(cfg, worker);
+  const workerRuntime = await resolveRuntimeScript(cfg, worker);
   if (!workerRuntime) {
     releaseRigLock(lock);
     return { ok: false, text: `⛔ 会话 worker 的运行本不可用：${relToRoot(cfg, worker)}\n⇒ 先登记，或走 pico_amend。` };
@@ -2246,21 +2253,21 @@ async function opBuild(cfg, args = {}, ctx = {}) {
     // ⚠️ 构建【不进沙箱】：实测沙箱下 cmake configure 会 AF 崩（CMAKE_EXIT=-1073741819 = 0xC0000005），
     //    外层 BUILD_EXIT 还被 ninja 的 "no work to do" 洗成 0 ⇒ 假成功（项目自己的老坑）。
     //    增量时又可能侥幸通过 ⇒ 表现为"有时崩有时过"，比稳定失败更坏。证据：台架接口沙箱化说明.md §三.9 与外部复核。
-    const fpBefore = fingerprintBuildTree(cfg, cwd);
+    const fpBefore = await fingerprintBuildTree(cfg, cwd);
     const res = await runProjectScript(cfg, script, ['-Repo', cwd], { cwd, timeoutMs });
-    const fpAfter = fingerprintBuildTree(cfg, cwd);
+    const fpAfter = await fingerprintBuildTree(cfg, cwd);
     const tainted = JSON.stringify(fpBefore) !== JSON.stringify(fpAfter);
     const logPath = path.join(cwd, 'debug_logs', 'build_log.txt');
     let fullLog = '';
     try {
-      fullLog = readFileSync(logPath, 'utf8');
+      fullLog = await fsp.readFile(logPath, 'utf8');
     } catch {
       fullLog = '';
     }
-    const info = res.ok ? writeBuildInfo(cfg, path.join(cwd, 'build'), 'root', ctx, { tainted, before: fpBefore, after: fpAfter }) : null;
+    const info = res.ok ? await writeBuildInfo(cfg, path.join(cwd, 'build'), 'root', ctx, { tainted, before: fpBefore, after: fpAfter }) : null;
     const errors = res.ok ? [] : firstErrors(`${fullLog}\n${res.stdout}\n${res.stderr}`);
     const extra = {
-      日志尾部: `\n${tailFile(logPath, 40, cfg)}`,
+      日志尾部: `\n${await tailFile(logPath, 40, cfg)}`,
       产物: `\n${artifactInfo(path.join(cwd, 'build', 'PicoPhone.uf2'))}`,
     };
     // 命令根本没跑起来时，别把【上一轮】的日志与产物摆出来 —— 那看起来像"构建成功"
@@ -2282,12 +2289,12 @@ async function opBuild(cfg, args = {}, ctx = {}) {
   }
   const script = path.join(cwd, 'tools', 'build_sub.ps1');
   // ⚠️ 同上：子工程构建也不进沙箱（它内部要走 cmake configure + 捕获原生输出）。
-  const fpBefore = fingerprintBuildTree(cfg, cwd);
+  const fpBefore = await fingerprintBuildTree(cfg, cwd);
   const res = await runProjectScript(cfg, script, scriptArgs, { cwd, timeoutMs });
-  const fpAfter = fingerprintBuildTree(cfg, cwd);
+  const fpAfter = await fingerprintBuildTree(cfg, cwd);
   const tainted = JSON.stringify(fpBefore) !== JSON.stringify(fpAfter);
   const outDir = path.join(cwd, target, buildSub);
-  const info = res.ok ? writeBuildInfo(cfg, outDir, target, ctx, { tainted, before: fpBefore, after: fpAfter }) : null;
+  const info = res.ok ? await writeBuildInfo(cfg, outDir, target, ctx, { tainted, before: fpBefore, after: fpAfter }) : null;
   const errors = res.ok ? [] : firstErrors(`${res.stdout}\n${res.stderr}`);
   const extra = { 产物: `\n${listUf2(outDir)}` };
   if (res.spawnError) delete extra.产物; // 同上：没跑起来就别摆旧产物
@@ -2375,7 +2382,7 @@ async function opFlash(cfg, args = {}, ctx = {}) {
   // ── 烧写断言（B-1）：动作即将执行处拦截 ────────────────────────────────────
   // 位置刻意放在拿锁之前：断言不过就不该占用台架锁，也不必让板子进 BOOTSEL。
   // 拒绝理由必须带**块号与退出码**，否则现场只能靠猜是"文件坏了"还是"拿错了"。
-  const imageGuard = firmware ? assertFirmwareImage(firmware) : null;
+  const imageGuard = firmware ? await assertFirmwareImage(firmware) : null;
   if (imageGuard && !imageGuard.ok) {
     return {
       ok: false,
@@ -2390,8 +2397,8 @@ async function opFlash(cfg, args = {}, ctx = {}) {
   const lock = acquireRigLock(cfg, `flash ${board || 'dut'} (${method})`, ctx);
   if (!lock.ok) return { ok: false, exitCode: null, text: lock.text };
 
-  const fingerprint = firmware ? firmwareFingerprint(firmware) : null;
-  const source = repoStamp(cfg);
+  const fingerprint = firmware ? await firmwareFingerprint(firmware) : null;
+  const source = await repoStamp(cfg);
   const attempts = [];
   let used = '';
   let res = null;
@@ -2523,7 +2530,7 @@ async function opSerial(cfg, args = {}, ctx = {}) {
     const extra = {};
     if (outFile) {
       extra['落盘'] = outFile;
-      extra['读到的内容'] = existsSync(outFile) ? `\n${tailFile(outFile, 120, cfg)}` : '(没有落盘文件)';
+      extra['读到的内容'] = existsSync(outFile) ? `\n${await tailFile(outFile, 120, cfg)}` : '(没有落盘文件)';
     }
     if (fencedNote) extra['围栏'] = fencedNote;
     return { ok: res.ok, exitCode: res.exitCode, text: describeRun(label, res, cfg, extra), json: { serial: { label, outFile, ok: res.ok } } };
@@ -2591,26 +2598,38 @@ async function opTemp(cfg, args = {}) {
 
   if (op === 'read') {
     if (!existsSync(target)) return { ok: false, exitCode: null, text: `不存在: ${target}` };
-    const buf = readFileSync(target);
-    const sliced = buf.length > maxBytes ? buf.subarray(buf.length - maxBytes) : buf;
-    const note = buf.length > maxBytes ? `\n[只显示末尾 ${maxBytes} / ${buf.length} 字节]` : '';
-    return { ok: true, exitCode: 0, text: `${target} (${buf.length} B)${note}\n${clip(decodeBuffer(sliced), cfg.maxOutputChars)}` };
+    // 只从文件末尾读 maxBytes：旧版先 readFileSync 整份再 subarray，目标大时白读整盘。
+    const st = await fsp.stat(target);
+    const cap = Number.isFinite(maxBytes) ? Math.max(0, Math.floor(maxBytes)) : 200000;
+    const startOff = Math.max(0, st.size - cap);
+    let buf = Buffer.alloc(Math.max(0, st.size - startOff));
+    const fh = await fsp.open(target, 'r');
+    try {
+      if (buf.length > 0) {
+        const r = await fh.read(buf, 0, buf.length, startOff);
+        buf = buf.subarray(0, r.bytesRead);
+      }
+    } finally {
+      await fh.close();
+    }
+    const note = st.size > cap ? `\n[只显示末尾 ${cap} / ${st.size} 字节]` : '';
+    return { ok: true, exitCode: 0, text: `${target} (${st.size} B)${note}\n${clip(decodeBuffer(buf), cfg.maxOutputChars)}` };
   }
 
   if (op === 'write' || op === 'append') {
-    mkdirSync(path.dirname(target), { recursive: true });
+    await fsp.mkdir(path.dirname(target), { recursive: true });
     const raw = String(args.content ?? '');
     const asBase64 = String(args.encoding ?? '').toLowerCase() === 'base64';
     const payload = asBase64 ? Buffer.from(raw, 'base64') : raw;
     if (op === 'write') {
-      if (asBase64) writeFileSync(target, payload);
-      else writeFileSync(target, payload, 'utf8');
+      if (asBase64) await fsp.writeFile(target, payload);
+      else await fsp.writeFile(target, payload, 'utf8');
     } else if (asBase64) {
-      appendFileSync(target, payload);
+      await fsp.appendFile(target, payload);
     } else {
-      appendFileSync(target, payload, 'utf8');
+      await fsp.appendFile(target, payload, 'utf8');
     }
-    const s = statSync(target);
+    const s = await fsp.stat(target);
     return { ok: true, exitCode: 0, text: `${op === 'write' ? '写入' : '追加'}完成: ${target} (${s.size} B${asBase64 ? '，base64 解码后' : ''})` };
   }
 
@@ -2618,20 +2637,20 @@ async function opTemp(cfg, args = {}) {
     const from = safeTempPath(cfg, String(args.from ?? ''));
     const to = safeTempPath(cfg, rel);
     if (!existsSync(from)) return { ok: false, exitCode: null, text: `源不存在: ${from}` };
-    mkdirSync(path.dirname(to), { recursive: true });
-    if (op === 'cp') copyFileSync(from, to);
-    else renameSync(from, to);
+    await fsp.mkdir(path.dirname(to), { recursive: true });
+    if (op === 'cp') await fsp.copyFile(from, to);
+    else await fsp.rename(from, to);
     return { ok: true, exitCode: 0, text: `${op === 'cp' ? '已复制' : '已移动'}: ${from} -> ${to}` };
   }
 
   if (op === 'mkdir') {
-    mkdirSync(target, { recursive: true });
+    await fsp.mkdir(target, { recursive: true });
     return { ok: true, exitCode: 0, text: `已创建目录: ${target}` };
   }
 
   if (op === 'rm') {
     if (!existsSync(target)) return { ok: false, exitCode: null, text: `不存在: ${target}` };
-    rmSync(target, { recursive: true, force: true });
+    await fsp.rm(target, { recursive: true, force: true });
     return { ok: true, exitCode: 0, text: `已删除: ${target}` };
   }
 
@@ -2893,7 +2912,7 @@ async function opAmend(cfg, args = {}) {
   if (verdict === '合理') {
     for (const rel of rels) registerTrust(cfg, path.join(cfg.root, rel));
     runtimeTreeKey = '';
-    lines.push(ensureRuntimeTree(cfg) ? `✅ 已登记并同步进运行本：${rels.join(', ')}` : '✗ 裁决合理，但运行本刷新失败（请查指纹）');
+    lines.push(await ensureRuntimeTree(cfg) ? `✅ 已登记并同步进运行本：${rels.join(', ')}` : '✗ 裁决合理，但运行本刷新失败（请查指纹）');
   } else {
     for (const rel of rels) {
       const wsPath = path.join(cfg.root, rel);
@@ -3541,6 +3560,41 @@ async function dispatchCommand(cfg, line, ctx = {}) {
 
 // ---------------------------------------------------------------- 插件入口
 
+// ---- 接口可暂停化：本机 HTTP 桥（外部按钮 / curl 可暂停恢复） -----------------
+function pauseBridgeReply(res, code, value) {
+  res.statusCode = code;
+  res.setHeader('content-type', 'application/json; charset=utf-8');
+  res.setHeader('cache-control', 'no-store');
+  res.end(JSON.stringify(value));
+}
+
+async function handlePauseHttpRequest(req, res) {
+  const url = new URL(req.url || '/.dsh-pico-jobs', 'http://127.0.0.1');
+  const action = url.pathname.replace(/^\/\.dsh-pico-jobs\/?/, '').replace(/\/+$/, '');
+  try {
+    if (req.method === 'GET' && (action === '' || action === 'list')) {
+      const jobs = [...gates.entries()].map(([jobId, g]) => ({ jobId, owner: g.owner ?? null, paused: Boolean(g.paused) }));
+      pauseBridgeReply(res, 200, { ok: true, jobs });
+      return;
+    }
+    if (req.method === 'POST' && (action === 'pause' || action === 'resume')) {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      let body = {};
+      try { body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'); } catch { body = {}; }
+      const id = String(body.jobId ?? '');
+      const gate = gates.get(id);
+      if (!gate) { pauseBridgeReply(res, 404, { ok: false, error: `no pausable job ${id}` }); return; }
+      const changed = action === 'pause' ? await gate.pause() : await gate.resume();
+      pauseBridgeReply(res, 200, { ok: true, jobId: id, paused: Boolean(gate.paused), changed });
+      return;
+    }
+    pauseBridgeReply(res, 404, { ok: false, error: 'not-found' });
+  } catch (error) {
+    pauseBridgeReply(res, 200, { ok: false, error: String(error && error.message ? error.message : error) });
+  }
+}
+
 /**
  * 注入系统提示的"台架须知"。为什么要有它（2026-10-06 实测）：
  *   本插件原先**只**注册工具 + 命令 ⇒ 对"新来的 AI"而言，唯一常显通道就是工具说明；
@@ -3559,7 +3613,7 @@ const RIG_PROMPT = [
 ].join('\n');
 
 export async function apply(ctx, rawConfig) {
-  const cfg = resolveConfig(rawConfig);
+  const cfg = await resolveConfig(rawConfig);
   // Host 进程 env 里没有 DSH_SESSION_ID；agent 服务能给出"当前调用链的发起者"。
   cfg.agentsService = ctx.get ? ctx.get('agents') : undefined;
   // ⚠️ 必须是 `cfg.profileName || ...`：直接赋值会把 config 里手填的 profileName 清成 ''。
@@ -3573,6 +3627,24 @@ export async function apply(ctx, rawConfig) {
   // 接口可暂停化：长调用登记进 DSH 的 jobs（后台任务栏），暂停闸门挂在 jobId 上。
   ctx.inject(['jobs'], (jobsCtx) => {
     if (jobsCtx.jobs && typeof jobsCtx.jobs.start === 'function') cfg.jobsService = jobsCtx.jobs;
+  });
+  // 接口可暂停化：HTTP 桥（/.dsh-pico-jobs/list | pause | resume），给外部按钮/curl 用。
+  ctx.inject(['webServer'], (webCtx) => {
+    try {
+      const webServer = webCtx && webCtx.webServer;
+      if (!webServer || typeof webServer.register !== 'function') return;
+      ctx.effect(() => {
+        const dispose = webServer.register({
+          kind: 'prefix',
+          path: '/.dsh-pico-jobs',
+          handler: handlePauseHttpRequest,
+        });
+        return typeof dispose === 'function' ? dispose : () => {};
+      }, 'dsh-picophone: pause bridge');
+      if (ctx.logger && typeof ctx.logger.info === 'function') ctx.logger.info('dsh-picophone: pause bridge at /.dsh-pico-jobs');
+    } catch (err) {
+      if (ctx.logger && typeof ctx.logger.warn === 'function') ctx.logger.warn(`dsh-picophone: 注册 pause bridge 失败: ${err && err.message}`);
+    }
   });
   // 审批服务：指纹不符时由 AI 发起申请、人点同意（不用人记任何命令）
   cfg.pluginCtx = ctx;

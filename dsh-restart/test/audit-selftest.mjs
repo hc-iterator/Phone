@@ -53,22 +53,22 @@ const close = audit.watchFiles([files[0]], 'selftest');
 fs.writeFileSync(files[0], 'v5', 'utf8');
 await new Promise((r2) => setTimeout(r2, 400));
 close();
-const recs = audit.read(1);
+const recs = await audit.read(1);
 const watchRecs = recs.filter((e) => e.kind === 'watch');
 ok('8 watch 事件落盘', watchRecs.length >= 1, `watch=${watchRecs.length}`);
 
 // 9 请求记录
 audit.noteRequest({ by: 'session-y', note: 'test note', targets: ['a', 'b'] });
-const req = audit.read(1).filter((e) => e.kind === 'request');
+const req = (await audit.read(1)).filter((e) => e.kind === 'request');
 ok('9 请求记录', req.length === 1 && req[0].by === 'session-y' && req[0].targets.length === 2);
 
 // 10 读窗口过滤
-const old = audit.read(0.00001);
+const old = await audit.read(0.00001);
 ok('10 读窗口过滤', Array.isArray(old));
 
 // 11 坏行/缺文件不崩
 fs.appendFileSync(audit.auditFile(), '{bad json}\n', 'utf8');
-ok('11 坏行不崩', Array.isArray(audit.read(1)));
+ok('11 坏行不崩', Array.isArray(await audit.read(1)));
 
 const total = pass + fail;
 console.log(`\nRESULT: ${pass}/${total} passed`);

@@ -166,7 +166,7 @@ const mkTask = () => ({
   check('工具建卡成功', made.ok === true && typeof made.id === 'string', JSON.stringify(made).slice(0, 120));
   const started = await status.execute({ id: made.id, stage: 'exploring', action: 'start' }, exec);
   check('工具推进 exploring=start', started.ok === true && started.status.exploring === 'running', JSON.stringify(started).slice(0, 160));
-  const reload = plugin._internals.load();
+  const reload = await plugin._internals.load();
   check('状态已落盘（重新 load 能读到）', Boolean(reload.tasks[made.id]) && reload.tasks[made.id].status.exploring === 'running');
   const outsider = await status.execute({ id: made.id, stage: 'exploring', action: 'complete' }, { agent: { id: 'session-nobody' } });
   check('工具层拒绝非成员', outsider.ok === false, JSON.stringify(outsider));
@@ -222,14 +222,14 @@ const mkTask = () => ({
   check('改进3 stage:phase 精确过滤可用', filteredStage.tasks.every((r) => r.row.status.exploring === 'not_started'), JSON.stringify(filteredStage.tasks.map((r) => r.row.status)));
 
   // 改进 4：fuse 可观测（视图里 fuse_set/fuse_dims，数值仍隐藏）
-  const reload = plugin._internals.load();
+  const reload = await plugin._internals.load();
   const t9 = reload.tasks[made.id];
   const v = lib.view(t9, 'manager');
   check('改进4 视图有 fuse_set', v.fuse_set === true);
   check('改进4 视图 fuse_dims 列出已设维度', Array.isArray(v.fuse_dims) && v.fuse_dims.includes('time') && !v.fuse_dims.includes('money'), JSON.stringify(v.fuse_dims));
   check('改进4 视图仍不含 fuse 数值', !('fuse' in v) && !JSON.stringify(v).includes('3600'));
   const noFuse = await T('task_create').execute({ name: '无熔断', goal: GOAL }, mgr);
-  const nf = plugin._internals.load().tasks[noFuse.id];
+  const nf = (await plugin._internals.load()).tasks[noFuse.id];
   check('改进4 未设熔断时 fuse_set=false 且 dims 为空', lib.fuseMeta(nf).fuse_set === false && lib.fuseMeta(nf).fuse_dims.length === 0);
 }
 

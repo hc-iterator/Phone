@@ -12,6 +12,7 @@
  */
 
 import * as fs from 'node:fs';
+import fsp from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
@@ -106,11 +107,11 @@ export function save(state) {
 }
 
 /** 会话目录：<DSH_HOME>/sessions/<工作区目录>/<sessionId> */
-export function findSessionDir(sessionId) {
+export async function findSessionDir(sessionId) {
   const root = path.join(home(), 'sessions');
   let buckets = [];
   try {
-    buckets = fs.readdirSync(root, { withFileTypes: true });
+    buckets = await fsp.readdir(root, { withFileTypes: true });
   } catch {
     return null;
   }
@@ -118,18 +119,18 @@ export function findSessionDir(sessionId) {
     if (!bucket.isDirectory()) continue;
     const dir = path.join(root, bucket.name, String(sessionId));
     try {
-      if (fs.statSync(dir).isDirectory()) return dir;
+      if ((await fsp.stat(dir)).isDirectory()) return dir;
     } catch {}
   }
   return null;
 }
 
 /** 真正删除会话目录。返回 true 表示目录已不存在。 */
-export function removeSessionDir(sessionId) {
-  const dir = findSessionDir(sessionId);
+export async function removeSessionDir(sessionId) {
+  const dir = await findSessionDir(sessionId);
   if (!dir) return true; // 已经没有目录，视为已清空
   try {
-    fs.rmSync(dir, { recursive: true, force: true });
+    await fsp.rm(dir, { recursive: true, force: true });
     return !fs.existsSync(dir);
   } catch {
     return false;
@@ -190,14 +191,14 @@ function isLive(ctx, sessionId) {
 }
 
 /** 搬进回收站。返回原始路径，供恢复用。 */
-function moveIn(sessionId) {
-  const dir = findSessionDir(sessionId);
+async function moveIn(sessionId) {
+  const dir = await findSessionDir(sessionId);
   if (!dir) return { ok: true, missing: true };
   const target = objectDir(sessionId);
   try {
-    fs.mkdirSync(path.dirname(target), { recursive: true });
-    if (fs.existsSync(target)) fs.rmSync(target, { recursive: true, force: true });
-    fs.renameSync(dir, target);
+    await fsp.mkdir(path.dirname(target), { recursive: true });
+    await fsp.rm(target, { recursive: true, force: true });
+    await fsp.rename(dir, target);
     return { ok: true, origin: dir };
   } catch (e) {
     return { ok: false, error: e && e.message ? e.message : String(e) };
@@ -205,15 +206,15 @@ function moveIn(sessionId) {
 }
 
 /** 原路搬回。 */
-function moveOut(entry) {
+async function moveOut(entry) {
   const from = objectDir(entry.sessionId);
   const to = entry.origin;
   if (!to) return { ok: false, error: '缺少原始路径，无法恢复' };
   try {
-    if (!fs.existsSync(from)) return { ok: false, error: '回收站里找不到该会话目录' };
-    fs.mkdirSync(path.dirname(to), { recursive: true });
-    if (fs.existsSync(to)) fs.rmSync(to, { recursive: true, force: true });
-    fs.renameSync(from, to);
+    try { await fsp.access(from); } catch { return { ok: false, error: '回收站里找不到该会话目录' }; }
+    await fsp.mkdir(path.dirname(to), { recursive: true });
+    await fsp.rm(to, { recursive: true, force: true });
+    await fsp.rename(from, to);
     return { ok: true };
   } catch (e) {
     return { ok: false, error: e && e.message ? e.message : String(e) };
@@ -221,11 +222,11 @@ function moveOut(entry) {
 }
 
 /** 彻底抹掉回收站里的那一份。 */
-function removeObject(sessionId) {
+async function removeObject(sessionId) {
   const target = objectDir(sessionId);
   try {
-    if (fs.existsSync(target)) fs.rmSync(target, { recursive: true, force: true });
-    return !fs.existsSync(target);
+    await fsp.rm(target, { recursive: true, force: true });
+    try { await fsp.access(target); return false; } catch { return true; }
   } catch {
     return false;
   }
@@ -350,7 +351,7 @@ export async function run(ctx, action, items = [], opts = {}) {
 
       // 旧版记录把目录搬走了，先原路搬回。
       if (entry.origin) {
-        const moved = moveOut(entry);
+        const moved = await moveOut(entry);
         if (!moved.ok) return { ok: false, error: `恢复失败：${moved.error}` };
       }
       // 解除归档。
@@ -391,8 +392,8 @@ export async function run(ctx, action, items = [], opts = {}) {
       if (!state.entries[sessionId]) continue;
       // 新版会话还在 live 树里（删除只摘分组+归档），真正清空才删目录；
       // 旧版记录可能还留在回收站对象目录里，两处都清。
-      const objGone = removeObject(sessionId);
-      const dirGone = removeSessionDir(sessionId);
+      const objGone = await removeObject(sessionId);
+      const dirGone = await removeSessionDir(sessionId);
       if (objGone && dirGone) {
         delete state.entries[sessionId];
         done.push(sessionId);
@@ -408,16 +409,16 @@ export async function run(ctx, action, items = [], opts = {}) {
   return { ok: false, error: `未知操作 ${action}` };
 }
 
-/** 过期清理：超过保留期就真删（删的是回收站里的那一份）。 */
-export function sweep(ctx) {
+/** 过期清理：超过保留期就真删（删的是回收站里的那一份）。全异步，不堵主线程。 */
+export async function sweep(ctx) {
   const state = load();
   const cutoff = Date.now() - RETAIN_MS;
   const removed = [];
   for (const [sessionId, entry] of Object.entries(state.entries)) {
     if (!entry || typeof entry.deletedAt !== 'number') continue;
     if (entry.deletedAt > cutoff) continue;
-    const objGone = removeObject(sessionId);
-    const dirGone = removeSessionDir(sessionId);
+    const objGone = await removeObject(sessionId);
+    const dirGone = await removeSessionDir(sessionId);
     if (objGone && dirGone) {
       delete state.entries[sessionId];
       removed.push(sessionId);
@@ -441,8 +442,13 @@ export function apply(ctx) {
   // 启动先扫一次，再每小时扫
   const kickoff = () => {
     try {
-      sweep(ctx);
-    } catch {}
+      const p = sweep(ctx);
+      if (p && typeof p.catch === 'function') {
+        p.catch((e) => console.error('[session-trash] 过期清理失败:', e && e.message ? e.message : String(e)));
+      }
+    } catch (e) {
+      console.error('[session-trash] 过期清理失败:', e && e.message ? e.message : String(e));
+    }
   };
   ctx.effect(() => {
     const timer = setInterval(kickoff, SWEEP_MS);

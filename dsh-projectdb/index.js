@@ -19,6 +19,49 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { Worker, isMainThread } from 'node:worker_threads';
+
+// ── host ↔ db worker RPC ────────────────────────────────────────────────
+// node:sqlite 只有同步 API。DatabaseSync 放在 DSH 主线程里会把整个宿主冻住
+// （尤其 busy_timeout=8000：锁冲突时主线程同步睡 8 秒）。DB 由常驻 worker 持有，
+// 主线程只 postMessage + await；工具接口/返回不变。
+let DB_WORKER = null;
+let nextRpcId = 1;
+const pendingRpc = new Map();
+function rejectPending(error) {
+  for (const p of pendingRpc.values()) p.reject(error);
+  pendingRpc.clear();
+}
+function getDbWorker() {
+  if (DB_WORKER) return DB_WORKER;
+  const w = new Worker(new URL('./db-worker.js', import.meta.url));
+  DB_WORKER = w;
+  w.on('message', (msg) => {
+    const p = pendingRpc.get(msg.id);
+    if (!p) return;
+    pendingRpc.delete(msg.id);
+    if (pendingRpc.size === 0) w.unref();
+    if (msg.ok) p.resolve(msg.result); else p.reject(new Error(msg.error || 'db worker error'));
+  });
+  w.on('error', (err) => {
+    if (DB_WORKER === w) DB_WORKER = null;
+    rejectPending(err instanceof Error ? err : new Error(String(err)));
+  });
+  w.on('exit', (code) => {
+    if (DB_WORKER === w) { DB_WORKER = null; rejectPending(new Error('db worker exited ' + code)); }
+  });
+  w.unref();
+  return w;
+}
+function callDbWorker(op, args = {}, sessionId = '') {
+  const w = getDbWorker();
+  w.ref();
+  return new Promise((resolve, reject) => {
+    const id = nextRpcId++;
+    pendingRpc.set(id, { resolve, reject });
+    w.postMessage({ id, op, args, sessionId });
+  });
+}
 
 const OUTPUT_SCHEMA = {
   type: 'object',
@@ -315,37 +358,37 @@ function buildToolDefinitions() {
         subject: { type: 'string' }, attribute: { type: 'string' }, value: { type: 'string' },
         unit: { type: 'string' }, source: { type: 'string', description: 'File:line or URL.' },
         confidence: { type: 'string', enum: ['高', '中', '低'] } } },
-      (a, s2) => opPut(a, s2)),
+      (a, s2) => callDbWorker('put', a, s2)),
     tool('proj_get', 'Get project facts by subject and/or attribute (substring match). This is the fast path that replaces reading many docs.',
       { type: 'object', additionalProperties: false, properties: {
         subject: { type: 'string' }, attribute: { type: 'string' }, limit: { type: 'number' } } },
-      (a) => opGet(a)),
+      (a) => callDbWorker('get', a)),
     tool('proj_history', 'Show all past values of one fact (append-only history), newest last.',
       { type: 'object', additionalProperties: false, required: ['subject', 'attribute'], properties: {
         subject: { type: 'string' }, attribute: { type: 'string' } } },
-      (a) => opHistory(a)),
+      (a) => callDbWorker('history', a)),
     tool('proj_restore', 'Roll a fact back to one historical version (index from proj_history, 1-based).',
       { type: 'object', additionalProperties: false, required: ['subject', 'attribute', 'index'], properties: {
         subject: { type: 'string' }, attribute: { type: 'string' }, index: { type: 'number' } } },
-      (a, s2) => opRestore(a, s2)),
+      (a, s2) => callDbWorker('restore', a, s2)),
     tool('proj_delete', 'Soft-delete a fact (kept in DB, recoverable with proj_undelete).',
       { type: 'object', additionalProperties: false, required: ['subject', 'attribute'], properties: {
         subject: { type: 'string' }, attribute: { type: 'string' } } },
-      (a, s2) => opDelete(a, s2)),
+      (a, s2) => callDbWorker('delete', a, s2)),
     tool('proj_undelete', 'Restore a soft-deleted fact.',
       { type: 'object', additionalProperties: false, required: ['subject', 'attribute'], properties: {
         subject: { type: 'string' }, attribute: { type: 'string' } } },
-      (a) => opUndelete(a)),
+      (a) => callDbWorker('undelete', a)),
     tool('proj_search', 'Substring search over subject/attribute/value (fast; no embeddings). Use it when you do not know the exact key.',
       { type: 'object', additionalProperties: false, required: ['query'], properties: {
         query: { type: 'string' }, limit: { type: 'number' } } },
-      (a) => opSearch(a)),
+      (a) => callDbWorker('search', a)),
     tool('proj_conflicts', 'List keys that hold more than one live value.',
       { type: 'object', additionalProperties: false, properties: {} },
-      () => opConflicts()),
+      () => callDbWorker('conflicts')),
     tool('proj_stats', 'Counts: live facts, deleted facts, history rows, subjects, DB size.',
       { type: 'object', additionalProperties: false, properties: {} },
-      () => opStats()),
+      () => callDbWorker('stats')),
   ];
 }
 
@@ -357,8 +400,14 @@ export async function apply(ctx) {
   }
 }
 
+/** worker 入口用；主线程的 tool 走上面的 callDbWorker，不直接调这些同步 op。 */
+export const __ops = {
+  put: opPut, get: opGet, history: opHistory, restore: opRestore, delete: opDelete,
+  undelete: opUndelete, search: opSearch, conflicts: opConflicts, stats: opStats,
+};
+
 // ── CLI：node index.js --import <jsonl> | --stats | --get subject [attr] ─────
-if (process.argv[1] && process.argv[1].endsWith('index.js')) {
+if (isMainThread && process.argv[1] && process.argv[1].endsWith('index.js')) {
   if (process.argv.includes('--import')) {
     const file = process.argv[process.argv.indexOf('--import') + 1];
     if (!file || !fs.existsSync(file)) { console.log('用法：--import <jsonl 路径>'); process.exit(2); }
@@ -384,4 +433,3 @@ if (process.argv[1] && process.argv[1].endsWith('index.js')) {
     console.log((await opGet({ subject, attribute })).text);
   }
 }
-

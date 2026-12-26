@@ -21,7 +21,12 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 
 // 先隔离临时目录再导入：插件在模块加载时就把审计路径定下来了。
-const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'bus-v13-'));
+// 某些受限运行环境里 os.tmpdir() 不可写/不可用（返回含 undefined 的假路径）：退回进程 cwd 下的 .tmp-test。
+function makeTmpDir(prefix) {
+  try { return fs.mkdtempSync(path.join(os.tmpdir(), prefix)); }
+  catch { const base = path.join(process.cwd(), '.tmp-test'); fs.mkdirSync(base, { recursive: true }); return fs.mkdtempSync(path.join(base, prefix)); }
+}
+const TMP = makeTmpDir('bus-v13-');
 process.env.TEMP = TMP;
 process.env.TMP = TMP;
 const HOME = path.join(TMP, 'home');
@@ -98,7 +103,7 @@ test('1 cmd_send 发完立即返回：无人回话也不阻塞，等待机制已
   assert.equal(mod.WAIT_TOTAL_MS, undefined, 'WAIT_TOTAL_MS 应已删除');
   assert.equal(mod.waitDecision, undefined, 'waitDecision 应已删除');
   assert.equal(mod.emptyTally, undefined, '旧的三类计数应已删除');
-  assert.doesNotMatch(SOURCE, /setTimeout\s*\(/, '源码里不应再有任何定时器');
+  assert.doesNotMatch(SOURCE, /WAIT_PHASES_MS|awaitReplies|waitDecision/, '旧的定时等回话机制应已删除（续派器是另一套）');
 });
 
 test('1b 一个接口：cmd_send 不再有 await / expectsReply 开关；新增 returnOK / returnQuestion', () => {

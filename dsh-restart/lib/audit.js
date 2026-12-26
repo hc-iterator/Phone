@@ -84,11 +84,11 @@ export function append(entry) {
 }
 
 /** 读最近 days 天的记录。 */
-export function read(days = 3, now = new Date()) {
+export async function read(days = 3, now = new Date()) {
   const cutoff = now.getTime() - days * 86_400_000;
   const out = [];
   try {
-    for (const line of fs.readFileSync(auditFile(), 'utf8').split('\n')) {
+    for (const line of (await fs.promises.readFile(auditFile(), 'utf8')).split('\n')) {
       if (!line.trim()) continue;
       try {
         const e = JSON.parse(line);

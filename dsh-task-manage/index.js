@@ -15,6 +15,7 @@
  */
 
 import fs from 'node:fs';
+import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -101,16 +102,17 @@ const keepalive = new Map();
 let activeCtx = null;
 
 /** 状态文件读写（原子写 + 坏文件留证，与 session-trash 同一套规矩） */
-export function load() {
+export async function load() {
   try {
-    const raw = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
+    const raw = JSON.parse(await fsp.readFile(STATE_FILE, 'utf8'));
     const tasks = raw && typeof raw.tasks === 'object' && raw.tasks ? raw.tasks : {};
     return { version: 1, tasks };
   } catch (e) {
     try {
-      if (fs.existsSync(STATE_FILE)) {
+      try { await fsp.access(STATE_FILE); } catch { return { version: 1, tasks: {} }; }
+      {
         const bad = `${STATE_FILE}.corrupt-${Date.now()}`;
-        fs.renameSync(STATE_FILE, bad);
+        await fsp.rename(STATE_FILE, bad);
         console.error('[task-manage] 状态文件损坏，已备份到', bad, String((e && e.message) || e));
       }
     } catch { /* 留证失败不影响主流程 */ }
@@ -118,12 +120,12 @@ export function load() {
   }
 }
 
-export function save(state) {
+export async function save(state) {
   try {
-    fs.mkdirSync(STATE_DIR, { recursive: true });
+    await fsp.mkdir(STATE_DIR, { recursive: true });
     const tmp = `${STATE_FILE}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(state, null, 2), 'utf8');
-    fs.renameSync(tmp, STATE_FILE);
+    await fsp.writeFile(tmp, JSON.stringify(state, null, 2), 'utf8');
+    await fsp.rename(tmp, STATE_FILE);
     return { ok: true };
   } catch (e) {
     const error = String((e && e.message) || e);
@@ -201,10 +203,10 @@ const TOOLS = [
       const v = validateCreate(args || {});
       if (!v.ok) return { ok: false, code: v.code, text: v.error };
 
-      const state = load();
+      const state = await load();
       const task = newTask(v.value, creator);
       state.tasks[task.id] = task;
-      const w = save(state);
+      const w = await save(state);
       if (!w.ok) return { ok: false, text: `写盘失败：${w.error}` };
 
       /*
@@ -261,7 +263,7 @@ const TOOLS = [
     output,
     async execute(args, exec) {
       const actor = String((exec && exec.agent && exec.agent.id) || '');
-      const state = load();
+      const state = await load();
       const task = state.tasks[String(args.id || '')];
       if (!task) return { ok: false, text: `找不到任务 ${args.id}` };
       const role = roleOf(task, actor);
@@ -296,7 +298,7 @@ const TOOLS = [
       }
       Object.assign(task, v.value);
       task.updatedAt = new Date().toISOString();
-      const w = save(state);
+      const w = await save(state);
       if (!w.ok) return { ok: false, text: `写盘失败：${w.error}` };
       return { ok: true, id: task.id, task: view(task, role), text: `已更新 ${task.id} 的 ${Object.keys(v.value).join(' / ')}` };
     },
@@ -316,7 +318,7 @@ const TOOLS = [
     output,
     async execute(args, exec) {
       const actor = String((exec && exec.agent && exec.agent.id) || '');
-      const state = load();
+      const state = await load();
       const task = state.tasks[String(args.id || '')];
       if (!task) return { ok: false, text: `找不到任务 ${args.id}` };
       const role = roleOf(task, actor);
@@ -334,7 +336,7 @@ const TOOLS = [
         if (paused) keepalive.delete(task.id);      // 冻结：立刻停止一切唤醒并清账
         notifyManager(task, oldLabel, paused ? '已暂停' : '运行中', actor);
         task.updatedAt = new Date().toISOString();
-        const w0 = save(state);
+        const w0 = await save(state);
         if (!w0.ok) return { ok: false, text: `写盘失败：${w0.error}` };
         return {
           ok: true, id: task.id, paused,
@@ -362,7 +364,7 @@ const TOOLS = [
       const at = new Date().toISOString();
       task.status = r.status;
       task.updatedAt = at;
-      const w = save(state);
+      const w = await save(state);
       if (!w.ok) return { ok: false, text: `写盘失败：${w.error}` };
 
       const toPhase = task.status[args.stage];
@@ -409,7 +411,7 @@ const TOOLS = [
     output,
     async execute(args, exec) {
       const actor = String((exec && exec.agent && exec.agent.id) || '');
-      const state = load();
+      const state = await load();
       const task = state.tasks[String(args.id || '')];
       if (!task) return { ok: false, text: `找不到任务 ${args.id}` };
       const role = roleOf(task, actor);
@@ -431,7 +433,7 @@ const TOOLS = [
       }
       task.board.push({ at: new Date().toISOString(), by: actor, role, text });
       task.updatedAt = new Date().toISOString();
-      const w = save(state);
+      const w = await save(state);
       if (!w.ok) return { ok: false, text: `写盘失败：${w.error}` };
       return { ok: true, id: task.id, count: task.board.length, text: `已留言（第 ${task.board.length} 条）` };
     },
@@ -449,7 +451,7 @@ const TOOLS = [
     output,
     async execute(args, exec) {
       const actor = String((exec && exec.agent && exec.agent.id) || '');
-      const state = load();
+      const state = await load();
       const ids = args && args.id ? [String(args.id)] : Object.keys(state.tasks);
       const rows = [];
       for (const id of ids) {
@@ -581,19 +583,18 @@ export function resolveWorkdir(name) {
   return { ok: true, abs, name: raw };
 }
 
-function dirStats(abs) {
+async function dirStats(abs) {
   try {
-    if (!fs.existsSync(abs)) return { exists: false, empty: true, files: 0 };
-    const entries = fs.readdirSync(abs);
+    try { await fsp.access(abs); } catch { return { exists: false, empty: true, files: 0 }; }
+    const entries = await fsp.readdir(abs);
     let files = 0;
-    const walk = (p) => entriesWalk(p);
-    function entriesWalk(p) {
-      for (const e of fs.readdirSync(p, { withFileTypes: true })) {
+    async function entriesWalk(p) {
+      for (const e of await fsp.readdir(p, { withFileTypes: true })) {
         const q = path.join(p, e.name);
-        if (e.isDirectory()) entriesWalk(q); else files += 1;
+        if (e.isDirectory()) await entriesWalk(q); else files += 1;
       }
     }
-    if (entries.length) walk(abs);
+    if (entries.length) await entriesWalk(abs);
     return { exists: true, empty: entries.length === 0, files };
   } catch { return { exists: false, empty: true, files: 0 }; }
 }
@@ -650,22 +651,22 @@ export function apply(ctx, config = {}) {
 
   // ── 2026-12-15 接线：全局身份标签（task_rounds / task_workspace 用）─────
   // role 不取自 args：PM 来自管理员名单 / session-settings；tester / worker 来自任务卡的登记。
-  const globalTags = (actor) => {
+  const globalTags = async (actor) => {
     const tags = new Set();
     if (isPMOrApprover(actor)) { tags.add('pm'); tags.add('approver'); tags.add('member'); }
-    const tasks = Object.values((load().tasks) || {});
+    const tasks = Object.values(((await load()).tasks) || {});
     if (tasks.some((x) => x && x.roles && x.roles.tester === actor)) { tags.add('tester'); tags.add('worker'); tags.add('member'); }
     else if (tasks.some((x) => x && (x.boundSession === actor || (Array.isArray(x.members) && x.members.includes(actor))))) { tags.add('worker'); tags.add('member'); }
     return tags;
   };
-  const globalAllow = (actor, key) => {
+  const globalAllow = async (actor, key) => {
     const row = PERMISSION_TABLE[key];
     if (!row) return false;
-    const tags = globalTags(actor);
+    const tags = await globalTags(actor);
     return row.allow.some((r) => tags.has(r));
   };
-  const roleOfCaller = (actor) => {
-    const tags = globalTags(actor);
+  const roleOfCaller = async (actor) => {
+    const tags = await globalTags(actor);
     if (tags.has('pm')) return 'pm';
     if (tags.has('tester')) return 'tester';
     if (tags.has('worker')) return 'worker';
@@ -719,7 +720,7 @@ export function apply(ctx, config = {}) {
           for (const e of fs.readdirSync(AGENTS_DIR, { withFileTypes: true })) {
             if (!e.isDirectory()) continue;
             const abs = path.join(AGENTS_DIR, e.name);
-            const st = dirStats(abs);
+            const st = await dirStats(abs);
             rows.push({ name: e.name, session: (db.items[e.name] || {}).session || null, empty: st.empty, files: st.files, path: abs });
           }
         } catch { /* 目录不可读就当空 */ }
@@ -786,13 +787,13 @@ export function apply(ctx, config = {}) {
       if (action === 'delete') {
         const r = resolveWorkdir(args && args.name);
         if (!r.ok) return { ok: false, code: r.code, text: r.error };
-        const st = dirStats(r.abs);
+        const st = await dirStats(r.abs);
         if (!st.exists) return { ok: false, code: 'not_found', text: '没有这个工作文件夹：' + r.name };
         const force = args && args.force === true;
         if (!st.empty && !force) {
           return { ok: false, code: 'not_empty', text: '拒绝删除：' + r.name + ' 里还有 ' + st.files + ' 个文件（要强删请带 force:true）' };
         }
-        try { fs.rmSync(r.abs, { recursive: true, force: true }); } catch (e) { return { ok: false, code: 'delete_failed', text: '删除失败：' + (e && e.message ? e.message : String(e)) }; }
+        try { await fsp.rm(r.abs, { recursive: true, force: true }); } catch (e) { return { ok: false, code: 'delete_failed', text: '删除失败：' + (e && e.message ? e.message : String(e)) }; }
         const db = loadWorkdirs();
         delete db.items[r.name];
         const w = saveWorkdirs(db);
@@ -819,7 +820,7 @@ export function apply(ctx, config = {}) {
     output,
     async execute(args, exec) {
       const actor = String((exec && exec.agent && exec.agent.id) || '');
-      const state = load();
+      const state = await load();
       const task = state.tasks[String(args.id || '')];
       if (!task) return { ok: false, text: `找不到任务 ${args.id}` };
       const role = roleOf(task, actor);
@@ -847,7 +848,7 @@ export function apply(ctx, config = {}) {
       keepalive.delete(task.id);                 // 清账：停止后不再唤醒
       task.stoppedAt = new Date().toISOString();
       task.stoppedReason = reason;
-      save(state);
+      await save(state);
       return {
         ok: true, id: task.id, stopped, text: `已停止 ${task.id} 的 ${stopped.length} 个 Worker${reason ? `（${reason}）` : ''}，维持已冻结`,
       };
@@ -905,7 +906,7 @@ export function apply(ctx, config = {}) {
       const action = String((args && args.action) || '');
       const limited = rateGate('task_manage', action, actor);
       if (limited) return limited;
-      const state = load();
+      const state = await load();
 
       if (action === 'list' || action === 'find') {
         let list = taskList(state);
@@ -967,7 +968,7 @@ export function apply(ctx, config = {}) {
         const existed = task.nameAliases.find((a) => (typeof a === 'string' ? a : a && a.name) === oldName);
         if (!existed && oldName) task.nameAliases.push({ name: oldName, until });
         task.updatedAt = now;
-        save(state);
+        await save(state);
         return {
           ok: true, id: task.id, name: newName, oldName,
           alias: existed ? null : oldName, until: existed ? (existed.until || until) : until,
@@ -1059,7 +1060,7 @@ export function apply(ctx, config = {}) {
         if (b.history.length > 200) b.history = b.history.slice(-200);
         task.budget = b;
         task.updatedAt = now;
-        save(state);
+        await save(state);
 
         return {
           ok: true, name: task.name, from, to,
@@ -1077,7 +1078,7 @@ export function apply(ctx, config = {}) {
       if (action === 'cancel') {
         task.lifecycle = 'cancelled';
         task.updatedAt = Date.now();
-        save(state);
+        await save(state);
         return { ok: true, name: task.name, cancelled: true, text: `已作废任务「${task.name}」（不可恢复）` };
       }
       return { ok: false, text: `未知动作 ${action}` };
@@ -1113,7 +1114,7 @@ export function apply(ctx, config = {}) {
             if (deprecatedAlias) action = 'create';
       const limited = rateGate('task_worker', action, actor);
       if (limited) return limited;
-      const state = load();
+      const state = await load();
 
       if (action === 'list' || action === 'find') {
         const rows = [];
@@ -1173,7 +1174,7 @@ export function apply(ctx, config = {}) {
 
           try {
             bindExisting(sessionId);
-            const w = save(state);
+            const w = await save(state);
             if (!w || w.ok === false) throw new Error((w && w.error) || '写盘失败');
           } catch (e) {
             return { ok: false, code: 'bind_failed', sessionId, task: task.name, text: `会话已建但绑卡失败：${e && e.message ? e.message : String(e)}` };
@@ -1209,7 +1210,7 @@ export function apply(ctx, config = {}) {
         // 分支 A：绑已有会话
         bindExisting(who);
         if (args && args.card) task.card = String(args.card).slice(0, 2000);
-        save(state);
+        await save(state);
         return {
           ok: true, worker: who, task: task.name, deprecated: usedDeprecatedTask,
           ...(deprecatedAlias ? { deprecatedAlias: 'spawn 已废弃，请用 create 且省略 session' } : {}),
@@ -1232,7 +1233,7 @@ export function apply(ctx, config = {}) {
         task.boundAt = Date.now();
         if (args && args.card) task.card = String(args.card).slice(0, 2000);
         task.updatedAt = Date.now();
-        save(state);
+        await save(state);
         return { ok: true, worker: who, from: fromTask.name, to: task.name, text: `已把 ${who} 从「${fromTask.name}」搬到「${task.name}」` };
       }
 
@@ -1245,7 +1246,7 @@ export function apply(ctx, config = {}) {
         task.members = (task.members || []).filter((m) => m !== who);
         if (task.boundSession === who) { task.boundSession = null; task.releasedAt = Date.now(); }
         task.updatedAt = Date.now();
-        save(state);
+        await save(state);
         return { ok: true, worker: who, task: task.name, [action === 'stop' ? 'stopped' : 'cancelled']: true, text: `已${action === 'stop' ? '停止' : '取消'} ${who} 在「${task.name}」的绑定` };
       }
       return { ok: false, text: `未知动作 ${action}` };
@@ -1272,7 +1273,7 @@ export function apply(ctx, config = {}) {
     async execute(args, exec) {
       const actor = actorOf(exec);
       if (!actor) return { ok: false, text: '拿不到调用者会话 id，拒绝执行' };
-      const state = load();
+      const state = await load();
       const task = byName(state, args && args.name);
       if (!task) return { ok: false, text: `找不到任务 ${args && args.name}` };
       const action = String((args && args.action) || '');
@@ -1303,7 +1304,7 @@ export function apply(ctx, config = {}) {
       if (!r || !r.ok) return { ok: false, code: (r && r.code) || 'rejected', text: String((r && r.error) || '被拒绝') };
 
       Object.assign(task, r.task);
-      save(state);
+      await save(state);
 
       // 事件①：ahead 把 coding 置 completed → 唤醒 Tester；没有可用会话就通知 PM
       if (action === 'ahead' && r.stage === 'coding' && task.status.coding === 'completed') {
@@ -1354,7 +1355,7 @@ export function apply(ctx, config = {}) {
     async execute(args, exec) {
       const actor = actorOf(exec);
       if (!actor) return { ok: false, text: '拿不到调用者会话 id，拒绝执行' };
-      const state = load();
+      const state = await load();
       // 旧调用兼容：老 task_board 直接传 {task|id, text}，没有 action → 按语义猜动作
       const legacy = args && !args.action;
       const action = String((args && args.action)
@@ -1374,7 +1375,7 @@ export function apply(ctx, config = {}) {
           if (!g.ok) return denyOf(g);
           task.board[idx].state = 'deleted';
           task.updatedAt = Date.now();
-          save(state);
+          await save(state);
           return { ok: true, id, deleted: true, text: `已删除留言 ${id}` };
         }
         return { ok: false, text: `找不到留言 ${id}` };
@@ -1393,7 +1394,7 @@ export function apply(ctx, config = {}) {
         const id = `msg-${randomUUID().slice(0, 6)}`;
         task.board.push({ id, task: task.name, text, by: actor, role: roleOf(task, actor), state: 'visible', at: Date.now() });
         task.updatedAt = Date.now();
-        save(state);
+        await save(state);
         return { ok: true, id, state: 'visible', text: `已留言 ${id}` };
       }
 
@@ -1422,7 +1423,7 @@ export function apply(ctx, config = {}) {
     async execute(args, exec) {
       const actor = actorOf(exec);
       if (!actor) return { ok: false, text: '拿不到调用者会话 id，拒绝执行' };
-      const state = load();
+      const state = await load();
       const task = byName(state, args && args.name);
       if (!task) return { ok: false, text: `找不到任务 ${args && args.name}` };
       const action = String((args && args.action) || '');
@@ -1448,19 +1449,19 @@ export function apply(ctx, config = {}) {
         if (!/^[0-9a-f]{7,40}$/i.test(commit)) return { ok: false, code: 'bad_commit', text: `commit 必须是 7–40 位十六进制（收到「${commit}」）` };
         Object.assign(task, addCheckpoint(task, { round: Number((args && args.round) || task.round || 1), commit, at: Date.now(), by: actor }));
         Object.assign(task, recordCommit(task, { commit }));
-        save(state);
+        await save(state);
         return { ok: true, name: task.name, commit, text: `已记录检查点（r${Number((args && args.round) || task.round || 1)}，${commit.slice(0, 7)}）` };
       }
       if (action === 'attach') {
         const branch = String((args && args.branch) || '') || branchNameFor(task, task.round || 1);
         // lib/repo.js 是纯函数：返回新对象，不改入参——必须回写
         Object.assign(task, attachRepo(task, { branch, commit: String((args && args.commit) || '') || null }));
-        save(state);
+        await save(state);
         return { ok: true, name: task.name, branch, text: `已绑定分支 ${branch}` };
       }
       if (action === 'rewind') {
         Object.assign(task, repoRewind(task, { name: task.name, round: Number((args && args.round) || task.round || 1), commit: String((args && args.commit) || '') }));
-        save(state);
+        await save(state);
         return { ok: true, name: task.name, text: `已回退到 ${String((args && args.commit) || '')}` };
       }
       return { ok: false, text: `未知动作 ${action}` };
@@ -1503,10 +1504,19 @@ export function apply(ctx, config = {}) {
     return undefined;
   };
 
+  // 状态落盘改异步后，一次「读→改→写」会跨多个 await；工具层串行执行，
+  // 避免两个会话同时 load→save 互相覆盖（与原同步写法同样的独占语义）。
+  let stateGate = Promise.resolve();
+  const runStateExclusive = (fn) => {
+    const run = stateGate.then(fn, fn);
+    stateGate = run.then(() => undefined, () => undefined);
+    return run;
+  };
+
   const wrapPlain = (def) => ({
     ...def,
     async execute(args, exec) {
-      const r = await def.execute(args, exec);
+      const r = await runStateExclusive(() => def.execute(args, exec));
       const plain = toPlain(r);
       return plain === undefined ? { ok: false, text: '工具没有返回可序列化的结果' } : plain;
     },
@@ -1524,7 +1534,7 @@ export function apply(ctx, config = {}) {
       const merged = { ...(args || {}), ...a };
       // 旧接口用 id 定位；新接口用 name——在这里把 id 翻成 name，别让调用方改
       if (!merged.name && merged.id) {
-        const hit = Object.values(load().tasks || {}).find((x) => x && x.id === merged.id);
+        const hit = Object.values((await load()).tasks || {}).find((x) => x && x.id === merged.id);
         if (hit) merged.name = hit.name;
       }
       return target.execute(merged, exec);
@@ -1558,8 +1568,8 @@ export function apply(ctx, config = {}) {
       const actor = actorOf(exec);
       if (!actor) return { ok: false, text: '拿不到调用者会话 id，拒绝执行' };
       const action = String((args && args.action) || '');
-      if (!globalAllow(actor, 'task_rounds.' + action)) return { ok: false, code: 'denied', text: 'action 不合法' };
-      const role = roleOfCaller(actor);
+      if (!(await globalAllow(actor, 'task_rounds.' + action))) return { ok: false, code: 'denied', text: 'action 不合法' };
+      const role = await roleOfCaller(actor);
       let r;
       if (action === 'new') r = roundsLib.createRound({ commitname: args && args.commitname, name: args && args.name, by: actor });
       else if (action === 'find') r = roundsLib.find({ commitname: args && args.commitname, name: args && args.name, nameRe: args && args.nameRe, time: args && args.time, limit: args && args.limit });
@@ -1597,14 +1607,14 @@ export function apply(ctx, config = {}) {
       const actor = actorOf(exec);
       if (!actor) return { ok: false, text: '拿不到调用者会话 id，拒绝执行' };
       const action = String((args && args.action) || '');
-      if (!globalAllow(actor, 'task_workspace.' + action)) return { ok: false, code: 'denied', text: 'action 不合法' };
+      if (!(await globalAllow(actor, 'task_workspace.' + action))) return { ok: false, code: 'denied', text: 'action 不合法' };
       const codeDir = String((args && args.codeDir) || config.codeDir || (config.repo ? path.join(config.repo, 'code') : path.join(process.cwd(), 'code')));
       let r;
-      if (action === 'init') r = workspaceLib.init({ name: args && args.name, codeDir, now: Date.now() });
-      else if (action === 'clean') r = workspaceLib.clean({ name: args && args.name, id: args && args.id, now: Date.now() });
-      else if (action === 'find') r = workspaceLib.find({ name: args && args.name, id: args && args.id, nameRe: args && args.nameRe, time: args && args.time });
-      else if (action === 'delete') r = workspaceLib.remove({ name: args && args.name, id: args && args.id });
-      else if (action === 'push') r = workspaceLib.push({ name: args && args.name, id: args && args.id, now: Date.now() });
+      if (action === 'init') r = await workspaceLib.init({ name: args && args.name, codeDir, now: Date.now() });
+      else if (action === 'clean') r = await workspaceLib.clean({ name: args && args.name, id: args && args.id, now: Date.now() });
+      else if (action === 'find') r = await workspaceLib.find({ name: args && args.name, id: args && args.id, nameRe: args && args.nameRe, time: args && args.time });
+      else if (action === 'delete') r = await workspaceLib.remove({ name: args && args.name, id: args && args.id });
+      else if (action === 'push') r = await workspaceLib.push({ name: args && args.name, id: args && args.id, now: Date.now() });
       else return { ok: false, text: '未知动作 ' + action };
       if (!r || r.ok === false) return { ok: false, code: (r && r.code) || 'rejected', text: String((r && (r.error || r.code)) || '被拒绝'), detail: r };
       return { ok: true, result: r, codeDir, text: JSON.stringify(r) };
@@ -1639,38 +1649,13 @@ export function apply(ctx, config = {}) {
     ctx.effect(() => ctx.tools.register(wrapped), `dsh-task-manage: ${def.name}`);
   }
 
-  // 任务维持：每 20 秒看一遍，只对「未暂停、未完成、有成员」的任务唤醒成员。
-  // keepAlive=false（默认）时整段不跑——一行唤醒都不发。
-  if (KA.enabled) {
-    const timer = setInterval(() => {
-      let state;
-      try { state = load(); } catch { return; }
-      const now = Date.now();
-      for (const [id, task] of Object.entries(state.tasks)) {
-        if (!shouldKeepAlive(task, { keepAlive: true })) { keepalive.delete(id); continue; }
-        const entry = keepalive.get(id) || { retries: 0, lastNudgeAt: 0 };
-        if (!shouldNudgeNow(entry, now, { maxRetries: KA.maxRetries, gapMs: KA.gapMs })) continue;
-        entry.retries += 1;
-        entry.lastNudgeAt = now;
-        // 2026-12-04 修：每次 tick 只唤醒 1 个成员，且整任务累计唤醒有硬上限，
-        // 防止"卡住的任务"被无限唤醒、把 DSH 打爆（用户实测崩过一次）。
-        const totalCap = Number.isFinite(Number(KA.totalCap)) ? Number(KA.totalCap) : 20;
-        if ((entry.total || 0) >= totalCap) { keepalive.set(id, entry); continue; }
-        const members = Array.isArray(task.members) ? task.members : [];
-        const member = members.length ? members[(entry.memberIdx || 0) % members.length] : null;
-        if (member) {
-          entry.memberIdx = ((entry.memberIdx || 0) + 1) % members.length;
-          entry.total = (entry.total || 0) + 1;
-          keepalive.set(id, entry);
-          void wakeMember(member, `【系统】任务 ${id} 仍在进行，请用 task_round(action=next/ahead/back) 推进阶段、用 task_board 留言；完成后调 report_ack。`);
-        } else {
-          keepalive.set(id, entry);
-        }
-      }
-    }, KA.gapMs);
-    if (typeof timer.unref === 'function') timer.unref();
-    ctx.effect(() => () => clearInterval(timer), 'dsh-task-manage: keepalive');
-  }
+  // 2026-12-25：旧 keepAlive 定时器退役。
+  // 它每 60s 对 members 里所有人轮流发「任务仍在进行」，不知道 worker 是否刚干完一轮、
+  // 也不知道它是否正在等 PM 答复（returnQuestion），会重复轰炸。
+  // 新机制在 dsh-agent-bus 的 continuation 调度器：turn/end 触发、退避、无进展上限、
+  // 等 PM 答复时永久阻塞；任务状态仍只读本插件的 tasks.json。
+  // 这里保留 shouldKeepAlive/shouldNudgeNow 纯函数（老测试还用），但不再启动任何定时器。
+  void KA; void keepalive; void shouldKeepAlive; void shouldNudgeNow;
 }
 
 /** 供自测复用（不依赖 ctx） */
@@ -1678,13 +1663,6 @@ export const _internals = { TOOLS, load, save, STATE_FILE, newTask, statusLine, 
 
 /** 身份注入相关的自测入口 */
 export const _identity = { BOOT_IDENTITY, IDENTITY_DEFAULTS, readIdentitySettings, identityTextFor, buildIdentitySnapshot, IDENTITY_SETTINGS_DIR };
-
-
-
-
-
-
-
 
 
 

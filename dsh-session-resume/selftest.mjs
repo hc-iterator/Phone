@@ -79,10 +79,10 @@ function writeSessionLog(sessionId, title) {
 }
 writeSessionLog(SESSION_A, 'Worker 演示会话');
 {
-  const file = mod.findSessionFile(SESSION_A);
+  const file = await mod.findSessionFile(SESSION_A);
   ok('能定位会话文件', !!file, String(file));
-  ok('标题解析正确', mod.sessionTitle(SESSION_A) === 'Worker 演示会话', String(mod.sessionTitle(SESSION_A)));
-  ok('找不到的会话返回 null', mod.sessionTitle('session-deadbeef') === null);
+  ok('标题解析正确', (await mod.sessionTitle(SESSION_A)) === 'Worker 演示会话', String(await mod.sessionTitle(SESSION_A)));
+  ok('找不到的会话返回 null', (await mod.sessionTitle('session-deadbeef')) === null);
 }
 
 // ── 2b. 投影缓存优先 ───────────────────────────────────────────────────
@@ -95,9 +95,9 @@ console.log('[2b] 投影缓存里的标题优先（带 / 不带 session- 前缀�
   fs.writeFileSync(path.join(dir, `${bare}.json`), JSON.stringify({
     version: 7, record: { rows: { title: { ver: 1, seq: 3, val: '缓存里的标题' } } },
   }), 'utf8');
-  ok('从不带前缀的缓存文件读到标题', mod.sessionTitle(SESSION_CACHE) === '缓存里的标题',
-    String(mod.sessionTitle(SESSION_CACHE)));
-  ok('没有缓存也没有日志时返回 null', mod.sessionTitle('session-88888888-8888-8888-8888-888888888888') === null);
+  ok('从不带前缀的缓存文件读到标题', (await mod.sessionTitle(SESSION_CACHE)) === '缓存里的标题',
+    String(await mod.sessionTitle(SESSION_CACHE)));
+  ok('没有缓存也没有日志时返回 null', (await mod.sessionTitle('session-88888888-8888-8888-8888-888888888888')) === null);
 }
 
 // ── 3. saveSnapshot ────────────────────────────────────────────────────
@@ -265,11 +265,11 @@ console.log('[8] 心跳：有 running 写一次，内容不变不重复写');
   fs.rmSync(STATE, { force: true });
   const agents = [{ id: SESSION_A, status: 'running' }];
   const before = Date.now();
-  const r1 = mod.heartbeatTick(agents, new Date(before));
+  const r1 = await mod.heartbeatTick(agents, new Date(before));
   ok('首次心跳写入', r1.written === true && r1.count === 1, JSON.stringify(r1));
   const st1 = fs.statSync(STATE);
   const body1 = fs.readFileSync(STATE, 'utf8');
-  const r2 = mod.heartbeatTick(agents, new Date(before + 30_000));
+  const r2 = await mod.heartbeatTick(agents, new Date(before + 30_000));
   ok('第二次心跳判为未变', r2.written === false && r2.reason === 'unchanged', JSON.stringify(r2));
   const st2 = fs.statSync(STATE);
   ok('文件没被重写', st1.mtimeMs === st2.mtimeMs && body1 === fs.readFileSync(STATE, 'utf8'));
@@ -283,7 +283,7 @@ console.log('[8] 心跳：有 running 写一次，内容不变不重复写');
 console.log('[9] 心跳：没有 running 会话时不写；旧快照要清掉');
 {
   fs.rmSync(STATE, { force: true });
-  const r = mod.heartbeatTick([{ id: SESSION_A, status: 'idle' }]);
+  const r = await mod.heartbeatTick([{ id: SESSION_A, status: 'idle' }]);
   ok('无 running 时不产生文件', r.reason === 'idle' && !fs.existsSync(STATE), JSON.stringify(r));
 
   fs.mkdirSync(path.dirname(STATE), { recursive: true });
@@ -291,7 +291,7 @@ console.log('[9] 心跳：没有 running 会话时不写；旧快照要清掉');
     savedAt: new Date().toISOString(), reason: 'heartbeat',
     sessions: [{ id: SESSION_A, at: new Date().toISOString() }],
   }), 'utf8');
-  const r2 = mod.heartbeatTick([]);
+  const r2 = await mod.heartbeatTick([]);
   ok('心跳写的旧快照被清掉（避免误唤醒）', r2.reason === 'idle' && !fs.existsSync(STATE));
 
   // 非心跳写的（退出钩子 / 恢复失败保留的条目）不能被心跳误删
@@ -299,7 +299,7 @@ console.log('[9] 心跳：没有 running 会话时不写；旧快照要清掉');
     savedAt: new Date().toISOString(), reason: 'signal:SIGTERM',
     sessions: [{ id: SESSION_A, at: new Date().toISOString() }],
   }), 'utf8');
-  const r3 = mod.heartbeatTick([]);
+  const r3 = await mod.heartbeatTick([]);
   ok('非心跳快照被保留', r3.reason === 'idle' && fs.existsSync(STATE));
 }
 
@@ -336,7 +336,7 @@ console.log('[11] 端到端：心跳写盘 → 硬杀（process.exit，不走 be
     process.env.TEMP = ${JSON.stringify(TMP)};
     const mod = await import(${JSON.stringify(INDEX)});
     const agents = [{ id: ${JSON.stringify(SESSION_A)}, status: 'running' }];
-    mod.heartbeatTick(agents);
+    await mod.heartbeatTick(agents);
     process.exit(0);
   `;
   const k = spawnSync(process.execPath, ['--input-type=module', '-e', hardKill], { stdio: 'ignore', timeout: 15000 });
