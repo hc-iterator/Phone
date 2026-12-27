@@ -21,6 +21,7 @@ export class CloudHostManager {
     ctx = null, config = {}, fetchImpl = globalThis.fetch, gateFetchImpl = null,
     WebSocketImpl = globalThis.WebSocket, credentials = null, approval = null,
     now = () => Date.now(), sleep = abortableSleep,
+    clawsgoTokenReader = readTokenFromClawsgo,
   }) {
     this.ctx = ctx;
     this.config = normalizeConfig(config);
@@ -31,6 +32,7 @@ export class CloudHostManager {
     this.approval = approval;
     this.now = now;
     this.sleep = sleep;
+    this.readLocalClawsgoToken = clawsgoTokenReader;
     this.busy = new Set();
     this.ops = new Map();
     this.seq = 0;
@@ -60,7 +62,86 @@ export class CloudHostManager {
       fetchImpl: this.fetchImpl,
       timeoutMs: this.config.requestTimeoutMs,
       onTokenRotated: async (token) => { await rotateCredential(credentials, token); },
+      onUnauthorized: async ({ usedToken }) => {
+        let local;
+        try { local = await this.readLocalClawsgoToken(this.config.clawsgoTokenHelper); }
+        catch { return null; }
+        if (typeof local !== 'string' || !local || local === usedToken) return null;
+        try { await rotateCredential(credentials, local); }
+        catch { /* still retry in memory; next call can re-read local storage */ }
+        return local;
+      },
     });
+  }
+
+  async _validateImportedToken(token, exec) {
+    let current = token;
+    const client = new ClawsGoClient({
+      apiBase: this.config.apiBase,
+      token,
+      teamId: this.config.teamId || '',
+      fetchImpl: this.fetchImpl,
+      timeoutMs: this.config.requestTimeoutMs,
+      onTokenRotated: async (rotated) => { current = rotated; },
+    });
+    try {
+      await client.getTeams({
+        timeoutMs: this.config.requestTimeoutMs,
+        signal: exec?.signal,
+        stage: 'token_import_validate',
+      });
+    } catch (error) {
+      if (error instanceof CloudHostError && error.code === 'auth_expired') {
+        throw new CloudHostError(
+          'token_expired',
+          '读到的 ClawsGO token 已被服务端拒绝（UNAUTHORIZED，可能已过期）；请在 ClawsGO 桌面端重新登录后再导入，或等待自动同步',
+          { stage: 'token_import_validate', retryable: true, upstreamCode: error.upstreamCode, httpStatus: error.httpStatus },
+        );
+      }
+      throw error;
+    }
+    return current;
+  }
+
+  /**
+   * Lightweight read-only getTeams call. It both verifies the token and lets
+   * ClawsGO's `set-auth-token` response header slide/rotate it. On 401 the
+   * normal client path also auto-syncs a newer token from ClawsGO desktop's
+   * local storage exactly once.
+   */
+  async heartbeat(exec = {}) {
+    const checkedAt = iso(this.now());
+    try {
+      const credentials = this._getCredentials();
+      if (!credentials) {
+        const r = { ok: false, configured: false, skipped: true, code: 'credentials_unavailable', stage: 'heartbeat', checkedAt };
+        this.lastHeartbeat = r;
+        return r;
+      }
+      const before = await readStoredCredential(credentials);
+      if (!before) {
+        const r = { ok: false, configured: false, skipped: true, code: 'not_configured', stage: 'heartbeat', checkedAt };
+        this.lastHeartbeat = r;
+        return r;
+      }
+      const client = await this._client(exec);
+      await client.getTeams({
+        timeoutMs: Math.min(this.config.requestTimeoutMs, this.config.heartbeatTimeoutMs),
+        signal: exec?.signal,
+        stage: 'token_heartbeat',
+      });
+      const after = await readStoredCredential(credentials);
+      const r = {
+        ok: true, configured: true, refreshed: before.token !== after?.token,
+        checkedAt,
+      };
+      this.lastHeartbeat = r;
+      return r;
+    } catch (error) {
+      const r = { ...errorResult(error, 'heartbeat'), checkedAt };
+      this.lastHeartbeat = r;
+      return r;
+    }
   }
 
   _terminal(client) {
@@ -563,16 +644,22 @@ export class CloudHostManager {
       const credentials = this._getCredentials();
       if (!credentials) throw new CloudHostError('credentials_unavailable', 'DSH credentials 服务不可用', { stage: 'credentials' });
       const action = typeof args.action === 'string' ? args.action : 'status';
-      if (action === 'status') return await credentialStatus(credentials);
+      if (action === 'heartbeat' || action === 'refresh') return await this.heartbeat(exec);
+      if (action === 'status') {
+        const st = await credentialStatus(credentials);
+        if (st.configured && this.lastHeartbeat) st.lastHeartbeat = this.lastHeartbeat;
+        return st;
+      }
       if (action === 'import') {
         const source = typeof args.source === 'string'
           ? args.source
           : (typeof args.path === 'string' && args.path ? 'file' : 'clawsgo');
         let token;
         if (source === 'file') token = await readTokenFromFile(args.path);
-        else if (source === 'clawsgo') token = await readTokenFromClawsgo(this.config.clawsgoTokenHelper);
+        else if (source === 'clawsgo') token = await this.readLocalClawsgoToken(this.config.clawsgoTokenHelper);
         else throw new CloudHostError('invalid_arguments', 'source 只能是 clawsgo 或 file', { stage: 'token_import' });
-        return await importCredential(credentials, token, source);
+        const validToken = await this._validateImportedToken(token, exec);
+        return await importCredential(credentials, validToken, source);
       }
       if (action === 'clear') return await clearCredential(credentials);
       throw new CloudHostError('invalid_arguments', 'action 只能是 status / import / clear', { stage: 'auth' });

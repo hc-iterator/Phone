@@ -19,6 +19,10 @@ export const DEFAULT_CONFIG = Object.freeze({
   terminalOpenDelayMs: 250,
   terminalEchoDelayMs: 250,
   maxOutputBytes: 32768,
+  autoRefresh: true,
+  tokenHeartbeatMs: 600000,
+  tokenHeartbeatInitialDelayMs: 3000,
+  heartbeatTimeoutMs: 10000,
   enableExec: false,
   enableScreen: false,
 });
@@ -27,7 +31,8 @@ const NUMERIC_KEYS = [
   'webPort', 'gatePort', 'requestTimeoutMs', 'doorTimeoutMs', 'probeTimeoutMs',
   'rebuildRequestTimeoutMs', 'rebuildActiveTimeoutMs', 'upScriptTimeoutMs',
   'gateReadyTimeoutMs', 'pollIntervalMs', 'probeIntervalMs', 'terminalOpenDelayMs',
-  'terminalEchoDelayMs', 'maxOutputBytes',
+  'terminalEchoDelayMs', 'maxOutputBytes', 'tokenHeartbeatMs',
+  'tokenHeartbeatInitialDelayMs', 'heartbeatTimeoutMs',
 ];
 
 function str(value, fallback = '') {
@@ -48,6 +53,7 @@ export function normalizeConfig(raw = {}) {
     if (Number.isFinite(n) && n >= 0) out[k] = n;
   }
   for (const k of ['enableExec', 'enableScreen']) out[k] = input[k] === true;
+  out.autoRefresh = input.autoRefresh !== false;
   if (!/^https?:\/\//i.test(out.apiBase)) throw new TypeError('apiBase must be http(s) URL');
   if (!out.publicDomainSuffix) throw new TypeError('publicDomainSuffix must not be empty');
   if (!Number.isInteger(out.webPort) || out.webPort <= 0 || out.webPort > 65535) throw new TypeError('webPort must be 1..65535');

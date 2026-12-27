@@ -97,11 +97,13 @@ export function buildTools(manager) {
       name: 'cloud_host_auth',
       description:
         '管理云主机管理插件的 ClawsGO 凭据（一次性本机导入）。action=import 从本机 ClawsGO 桌面端本地存储或只含 token 的本机文件导入 token；'
-        + 'token 不经参数或结果返回，保存在 DSH credentials 记录中。action=status 只看是否已配置，action=clear 清除。',
+        + '导入前先调用只读 getTeams 验证并接受 set-auth-token 轮转；过期 token 不会被当作成功导入。'
+        + 'action=refresh/heartbeat 立即用只读 getTeams 自动续期/同步；token 不经参数或结果返回，保存在 DSH credentials 记录中。'
+        + 'action=status 只看是否已配置，action=clear 清除。',
       parameters: {
         type: 'object', additionalProperties: false,
         properties: {
-          action: { type: 'string', enum: ['status', 'import', 'clear'], description: '默认 status。' },
+          action: { type: 'string', enum: ['status', 'import', 'clear', 'refresh', 'heartbeat'], description: '默认 status；refresh/heartbeat 立即做一次只读续期。' },
           source: { type: 'string', enum: ['clawsgo', 'file'], description: 'import 的来源；省略时若有 path 用 file，否则 clawsgo。' },
           path: { type: 'string', description: 'source=file 时，本机只含 token 的文本文件路径。不要把 token 本身放进参数。' },
         },
@@ -119,6 +121,36 @@ export async function apply(ctx, rawConfig = {}) {
   }
   if (rawConfig?.smokeAnnounce === true) {
     console.log(`[dsh-cloud-host-manager] registered ${definitions.map((d) => d.name).join(', ')}`);
+  }
+
+  // Sliding-token keepalive. The desktop app only gets a new token from a
+  // successful API response's set-auth-token header; a periodic read-only call
+  // keeps that sliding refresh going without user-triggered cloud_host_* calls.
+  if (manager.config.autoRefresh && manager.config.tokenHeartbeatMs > 0) {
+    let stopped = false;
+    let running = false;
+    let controller = null;
+    const tick = () => {
+      if (stopped || running) return;
+      running = true;
+      controller = new AbortController();
+      void manager.heartbeat({ signal: controller.signal }).finally(() => {
+        running = false;
+        controller = null;
+      });
+    };
+    ctx.effect(() => {
+      const initialTimer = setTimeout(tick, Math.max(0, manager.config.tokenHeartbeatInitialDelayMs));
+      const intervalTimer = setInterval(tick, manager.config.tokenHeartbeatMs);
+      initialTimer.unref?.();
+      intervalTimer.unref?.();
+      return () => {
+        stopped = true;
+        clearTimeout(initialTimer);
+        clearInterval(intervalTimer);
+        try { controller?.abort(); } catch { /* ignore */ }
+      };
+    }, 'dsh-cloud-host-manager: token heartbeat');
   }
 }
 

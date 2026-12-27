@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-cloud-host-manager",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "type": "module",
   "description": "Manage the ClawsGO cloud host and its DSH from local DSH: status, connect, rebuild, up.sh and door entry.",

@@ -19,7 +19,10 @@ function asList(data, keys) {
 }
 
 export class ClawsGoClient {
-  constructor({ apiBase, token, teamId = '', fetchImpl = globalThis.fetch, timeoutMs = 30000, onTokenRotated = null }) {
+  constructor({
+    apiBase, token, teamId = '', fetchImpl = globalThis.fetch, timeoutMs = 30000,
+    onTokenRotated = null, onUnauthorized = null,
+  }) {
     if (typeof fetchImpl !== 'function') throw new TypeError('fetchImpl missing');
     this.apiBase = String(apiBase).replace(/\/+$/, '');
     this.token = token;
@@ -27,10 +30,12 @@ export class ClawsGoClient {
     this.fetchImpl = fetchImpl;
     this.timeoutMs = timeoutMs;
     this.onTokenRotated = onTokenRotated;
+    this.onUnauthorized = onUnauthorized;
   }
 
   async rpc(name, data = {}, opts = {}) {
     const stage = opts.stage || name;
+    const sentToken = this.token;
     const timeoutMs = opts.timeoutMs ?? this.timeoutMs;
     let url;
     try {
@@ -109,6 +114,18 @@ export class ClawsGoClient {
     if (!res.ok || body?.error) {
       const upstream = body?.error?.code || `HTTP_${res.status}`;
       const code = mapUpstreamCode(upstream, res.status);
+      if (code === 'auth_expired' && opts.authRetried !== true) {
+        let retryToken = this.token !== sentToken ? this.token : null;
+        if (!retryToken && typeof this.onUnauthorized === 'function') {
+          try {
+            retryToken = await this.onUnauthorized({ usedToken: sentToken, upstreamCode: upstream, stage });
+          } catch { retryToken = null; }
+        }
+        if (typeof retryToken === 'string' && retryToken && retryToken !== sentToken) {
+          this.token = retryToken;
+          return await this.rpc(name, data, { ...opts, authRetried: true });
+        }
+      }
       const msg = body?.error?.message || `HTTP ${res.status}`;
       const text = code === 'auth_expired'
         ? `ClawsGO 登录失效，请重新登录并导入凭据（${upstream}）`

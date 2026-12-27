@@ -15,4 +15,4 @@
 
 只使用 ClawsGO 已逆向的 host/terminal 接口与云上 DSH 现有的门禁端点。v0.1 不安装云上被控端、不自动自愈、不创建或删除云主机，也不修改云上脚本。凭据经 DSH 的 credentials 服务保存；token、终端 secret 和 dsh web token 不会放进普通日志或工具参数。
 
-尚未在 3080 运行副本或真实云主机上加载；开发与验证只使用工作区内的 mock 和隔离 DSH。
+已由权限管理员于 2026-12-25 安装到本地 DSH 3080（`dsh-plugins` commit `b9ca42e`，同步 trust）；六个工具注册成功，并完成真实只读 `cloud_host_status` 与公网门禁探针联调。未调用真实 `connect`/`door`/`up`/`rebuild`。详见验证记录。

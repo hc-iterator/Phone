@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { startMock } from './mock-clawsgo.mjs';
 import { CloudHostManager, buildTools, apply } from '../index.js';
 import {
-  CREDENTIAL_KEY, importCredential, readStoredCredential, clawsgoTokenHelperCandidates,
+  CREDENTIAL_KEY, importCredential, readStoredCredential, clawsgoTokenHelperCandidates, readTokenFromClawsgo,
 } from '../lib/credentials.js';
 import { redactText, safeTail } from '../lib/redact.js';
 
@@ -84,6 +84,9 @@ async function makeRig(opts = {}) {
   if (credentials && opts.importCredential !== false) await importCredential(credentials, TOKEN, 'test');
   const approval = Object.prototype.hasOwnProperty.call(opts, 'approval') ? opts.approval : approvalMock('allowed-once');
   const gateFetch = opts.gateFetch || makeGate(mock.state);
+  const clawsgoTokenReader = Object.prototype.hasOwnProperty.call(opts, 'clawsgoTokenReader')
+    ? opts.clawsgoTokenReader
+    : async () => TOKEN;
   const manager = new CloudHostManager({
     config: { apiBase: mock.baseUrl, ...FAST, ...(opts.config || {}) },
     credentials,
@@ -91,8 +94,9 @@ async function makeRig(opts = {}) {
     fetchImpl: globalThis.fetch,
     gateFetchImpl: gateFetch,
     WebSocketImpl: globalThis.WebSocket,
+    clawsgoTokenReader,
   });
-  return { mock, credentials, approval, manager, gateFetch };
+  return { mock, credentials, approval, manager, gateFetch, clawsgoTokenReader };
 }
 
 async function withRig(opts, fn) {
@@ -120,7 +124,7 @@ const test = (name, fn) => tests.push([name, fn]);
 test('manifest, metadata and tool registration', async () => {
   const pkg = JSON.parse(await fs.readFile(new URL('../package.json', import.meta.url), 'utf8'));
   assert.equal(pkg.name, '@local/dsh-cloud-host-manager');
-  assert.equal(pkg.version, '0.1.0');
+  assert.equal(pkg.version, '0.1.1');
   assert.equal(pkg.engines.dsh, '^0.3.0-rc.2');
   assert.equal(pkg.dsh.bundle.patch, './cordis.patch.yml');
   for (const f of ['../locale/zh.json', '../locale/en.json', '../icon.svg', '../docs/DETAIL.md']) {
@@ -187,13 +191,7 @@ test('auth: configurable ClawsGO local-storage helper path (installed-copy fallb
   await fs.writeFile(helper, `export async function readClawsgoToken() { return ${JSON.stringify(helperToken)}; }\n`, 'utf8');
   try {
     assert.ok(clawsgoTokenHelperCandidates(fileURLToPath(helper)).includes(fileURLToPath(helper)));
-    await withRig({ config: { clawsgoTokenHelper: fileURLToPath(helper) }, importCredential: false }, async ({ manager, credentials }) => {
-      const r = await manager.auth({ action: 'import', source: 'clawsgo' });
-      assert.equal(r.ok, true, JSON.stringify(r));
-      assert.equal(r.source, 'clawsgo');
-      assert.equal((await readStoredCredential(credentials)).token, helperToken);
-      assert.equal(JSON.stringify(r).includes(helperToken), false);
-    });
+    assert.equal(await readTokenFromClawsgo(fileURLToPath(helper)), helperToken);
   } finally {
     await fs.rm(helper, { force: true });
   }
@@ -494,6 +492,92 @@ test('auth: UNAUTHORIZED is auth_expired with clear message', async () => {
     assert.equal(r.ok, false);
     assert.equal(r.code, 'auth_expired');
     assert.match(r.message, /重新|登录|凭据/);
+  });
+});
+
+test('auth: 401 auto-syncs a newer ClawsGO desktop token once and retries the original call', async () => {
+  const NEW = 'external-new-clawsgo-token-abcdefghijk';
+  await withRig({
+    setup: (s) => { s.validToken = NEW; },
+    clawsgoTokenReader: async () => NEW,
+  }, async ({ manager, mock, credentials }) => {
+    const r = await manager.status({}, exec());
+    assert.equal(r.ok, true, JSON.stringify(r));
+    assert.equal((await readStoredCredential(credentials)).token, NEW);
+    const teamsCalls = mock.state.calls.filter((c) => c.name === 'getTeams');
+    assert.equal(teamsCalls.length, 2);
+    assert.equal(teamsCalls[0].authorization, `Bearer ${TOKEN}`);
+    assert.equal(teamsCalls[1].authorization, `Bearer ${NEW}`);
+    const lastStatus = [...mock.state.calls].reverse().find((c) => c.name === 'getHostStatus');
+    assert.equal(lastStatus.authorization, `Bearer ${NEW}`);
+  });
+});
+
+test('auth: 401 with the same local token does not loop or auto-import forever', async () => {
+  let reads = 0;
+  await withRig({
+    setup: (s) => { s.validToken = 'some-other-valid-token-abcdefghijk'; },
+    clawsgoTokenReader: async () => { reads += 1; return TOKEN; },
+  }, async ({ manager, mock }) => {
+    const r = await manager.status({}, exec());
+    assert.equal(r.ok, false);
+    assert.equal(r.code, 'auth_expired');
+    assert.equal(reads, 1);
+    assert.equal(count(mock.state, 'getTeams'), 1);
+  });
+});
+
+test('auth: import rejects an expired token, does not overwrite a valid record, and never reports success', async () => {
+  const stale = 'stale-local-clawsgo-token-abcdefghijk';
+  await withRig({
+    setup: (s) => { s.validToken = TOKEN; }, // existing DSH record TOKEN is valid
+    clawsgoTokenReader: async () => stale,
+  }, async ({ manager, credentials, mock }) => {
+    const r = await manager.auth({ action: 'import', source: 'clawsgo' });
+    assert.equal(r.ok, false);
+    assert.equal(r.code, 'token_expired');
+    assert.match(r.message, /重新登录|过期/);
+    assert.equal((await readStoredCredential(credentials)).token, TOKEN);
+    assert.equal(JSON.stringify(r).includes(stale), false);
+    assert.equal(count(mock.state, 'getTeams'), 1);
+  });
+});
+
+test('auth: import validates the token and stores the rotated set-auth-token value', async () => {
+  const fresh = 'fresh-local-clawsgo-token-abcdefghijk';
+  await withRig({
+    importCredential: false,
+    clawsgoTokenReader: async () => fresh,
+    setup: (s) => { s.validToken = fresh; s.rotateOnCalls = ['getTeams']; },
+  }, async ({ manager, credentials, mock }) => {
+    const r = await manager.auth({ action: 'import', source: 'clawsgo' });
+    assert.equal(r.ok, true, JSON.stringify(r));
+    assert.ok(mock.state.rotatedTo);
+    assert.equal((await readStoredCredential(credentials)).token, mock.state.rotatedTo);
+    assert.equal(JSON.stringify(r).includes(fresh), false);
+  });
+});
+
+test('auth: heartbeat rotates a successful token via set-auth-token response header', async () => {
+  await withRig({}, async ({ manager, mock, credentials }) => {
+    mock.state.rotateOnCalls = ['getTeams'];
+    const r = await manager.heartbeat();
+    assert.equal(r.ok, true, JSON.stringify(r));
+    assert.equal(r.configured, true);
+    assert.equal(r.refreshed, true);
+    assert.ok(mock.state.rotatedTo);
+    assert.equal((await readStoredCredential(credentials)).token, mock.state.rotatedTo);
+    assert.equal(count(mock.state, 'getTeams'), 1);
+  });
+});
+
+test('auth: heartbeat without a stored credential is skipped and makes no API call', async () => {
+  await withRig({ importCredential: false }, async ({ manager, mock }) => {
+    const r = await manager.heartbeat();
+    assert.equal(r.ok, false);
+    assert.equal(r.skipped, true);
+    assert.equal(r.code, 'not_configured');
+    assert.equal(mock.state.calls.length, 0);
   });
 });
 

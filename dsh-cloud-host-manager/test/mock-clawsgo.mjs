@@ -60,6 +60,7 @@ export async function startMock(overrides = {}) {
     doorCounter: 0,
     doorForceError: null,
     unauthorized: false,
+    validToken: null,
     unreachable: false,
     rotateOnNext: null,
     rotateOnCalls: [], // names
@@ -185,6 +186,10 @@ export async function startMock(overrides = {}) {
       }
       if (state.unauthorized) {
         json(res, 401, { error: { code: 'UNAUTHORIZED', message: 'simulated unauthorized' } });
+        return;
+      }
+      if (state.validToken && call.authorization !== `Bearer ${state.validToken}`) {
+        json(res, 200, { data: null, error: { code: 'UNAUTHORIZED', message: 'Not logged in' } });
         return;
       }
       let body;
