@@ -1,0 +1,22 @@
+{
+  "name": "@local/dsh-printer",
+  "version": "0.1.0",
+  "private": true,
+  "description": "打印机接口：列打印机、数页数、只打指定页、手动双面分批、按纸张缩放撑满页面。Windows + Word COM。",
+  "type": "module",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "README.md",
+    "cordis.patch.yml",
+    "docs"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

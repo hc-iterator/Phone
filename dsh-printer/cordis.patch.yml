@@ -1,0 +1,3 @@
+- insert:
+    - id: dsh-printer
+      name: '@local/dsh-printer'
