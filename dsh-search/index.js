@@ -37,6 +37,14 @@ function getSearchWorker() {
   const w = new Worker(new URL('./search-worker.js', import.meta.url));
   SEARCH_WORKER = w;
   w.on('message', (msg) => {
+    if (msg && msg.type === 'reindex-progress') {
+      REINDEX_STATE = {
+        running: true, phase: msg.phase || 'reindex', total: msg.total || 0, done: msg.done || 0,
+        skipped: msg.skipped || 0, failed: msg.failed || 0, docs: msg.docs || 0, redone: msg.redone || 0,
+        elapsedMs: msg.elapsedMs || 0, current: msg.current || '',
+      };
+      return;
+    }
     const p = pendingRpc.get(msg.id);
     if (!p) return;
     pendingRpc.delete(msg.id);
@@ -122,29 +130,89 @@ function loadTokenizer() {
   return TOKENIZER;
 }
 
+// 2026-12-31 性能优化：旧实现每轮全量扫描符号表、只合并一对（O(n²)）。
+// 这里改成「最小堆 + 双向链表」O(n log n)（rank 相同取最左，与旧实现一致），并按 part 缓存。
+// 另：旧 decodeFrames 实测 zstdDecompressSync 只解第一帧，不是重复解压，故它未改。
+const PART_CACHE = new Map();
+const PART_CACHE_MAX = 50000;
+
+function mergePart(part, ranks, byteToUni) {
+  let s = '';
+  for (const b of Buffer.from(part, 'utf8')) s += byteToUni.get(b);
+  const initial = Array.from(s);
+  const n = initial.length;
+  if (n <= 1) return initial;
+  const sym = initial.slice();
+  const prev = new Array(n), next = new Array(n), alive = new Array(n).fill(true);
+  for (let i = 0; i < n; i++) { prev[i] = i - 1; next[i] = i + 1 < n ? i + 1 : -1; }
+  const heap = []; // [rank, pos]
+  const less = (a, b) => (a[0] !== b[0] ? a[0] < b[0] : a[1] < b[1]);
+  const heapPush = (node) => {
+    heap.push(node);
+    let k = heap.length - 1;
+    while (k > 0) {
+      const p = (k - 1) >> 1;
+      if (!less(heap[k], heap[p])) break;
+      const t = heap[p]; heap[p] = heap[k]; heap[k] = t; k = p;
+    }
+  };
+  const heapPop = () => {
+    const top = heap[0];
+    const last = heap.pop();
+    if (heap.length) {
+      heap[0] = last;
+      let k = 0;
+      for (;;) {
+        const l = k * 2 + 1, r = l + 1;
+        let m = k;
+        if (l < heap.length && less(heap[l], heap[m])) m = l;
+        if (r < heap.length && less(heap[r], heap[m])) m = r;
+        if (m === k) break;
+        const t = heap[k]; heap[k] = heap[m]; heap[m] = t; k = m;
+      }
+    }
+    return top;
+  };
+  const pushPair = (pos) => {
+    if (pos < 0 || pos >= n) return;
+    const j = next[pos];
+    if (j === -1 || !alive[pos] || !alive[j]) return;
+    const r = ranks.get(sym[pos] + ' ' + sym[j]);
+    if (r !== undefined) heapPush([r, pos]);
+  };
+  for (let i = 0; i < n - 1; i++) pushPair(i);
+  while (heap.length > 0) {
+    const [r, pos] = heapPop();
+    const j = next[pos];
+    if (!alive[pos] || j === -1 || !alive[j]) continue;
+    if (ranks.get(sym[pos] + ' ' + sym[j]) !== r) continue; // 过期堆项
+    sym[pos] = sym[pos] + sym[j];
+    alive[j] = false;
+    next[pos] = next[j];
+    if (next[j] !== -1) prev[next[j]] = pos;
+    const left = prev[pos];
+    if (left >= 0) pushPair(left);
+    pushPair(pos);
+  }
+  const out = [];
+  for (let i = 0; i !== -1; i = next[i]) out.push(sym[i]);
+  return out;
+}
+
 function tokenize(text) {
   const { ranks, byteToUni } = loadTokenizer();
   const out = [];
   const parts = text.match(/[\u4e00-\u9fff\u3040-\u30ff]+|\p{N}{1,3}|[^\s\u4e00-\u9fff\u3040-\u30ff\p{N}]+|\s+/gu) || [];
   for (const part of parts) {
     // 修复（G 路 #1）：空白与纯标点不建索引。
-    //   之前 `\s+` 也被切成一个 token（byte-level 的 "Ġ"），实测它命中 20303 条消息（占 91%），
-    //   再被每 token 的 LIMIT 截断 ⇒ 带空格的多词查询只在最老的 5000 条里求交，**真值 1 条却返回 0**。
-    //   空白/标点对检索没有区分度，直接丢掉：索引更小，查询也不会再被它们污染。
     if (!/[\p{L}\p{N}]/u.test(part)) continue;
-    let s = '';
-    for (const b of Buffer.from(part, 'utf8')) s += byteToUni.get(b);
-    let syms = Array.from(s);
-    while (syms.length > 1) {
-      let best = Infinity, at = -1;
-      for (let i = 0; i < syms.length - 1; i++) {
-        const r = ranks.get(syms[i] + ' ' + syms[i + 1]);
-        if (r !== undefined && r < best) { best = r; at = i; }
-      }
-      if (at < 0) break;
-      syms = syms.slice(0, at).concat([syms[at] + syms[at + 1]], syms.slice(at + 2));
+    let toks = PART_CACHE.get(part);
+    if (toks === undefined) {
+      toks = mergePart(part, ranks, byteToUni);
+      if (PART_CACHE.size >= PART_CACHE_MAX) PART_CACHE.clear();
+      PART_CACHE.set(part, toks);
     }
-    for (const sym of syms) out.push(sym);
+    for (const t of toks) out.push(t);
   }
   return out;
 }
@@ -239,23 +307,32 @@ function indexFile(db, file, sessionId) {
   if (known && known.mtime === Math.floor(st.mtimeMs) && known.size === st.size) return 0;
 
   // 重建这个会话：先删旧的（增量更新靠 mtime 判断，重写比打补丁简单且不易错）
-  const oldDocs = db.prepare('SELECT id FROM docs WHERE session = ?').all(sessionId);
-  for (const row of oldDocs) db.prepare('DELETE FROM postings WHERE doc = ?').run(row.id);
-  db.prepare('DELETE FROM docs WHERE session = ?').run(sessionId);
-
+  // 2026-12-31 优化：整个文件的删/插包进一个事务（旧版每条语句各自 autocommit）；
+  // 解码+抽文本放在事务外，缩短写锁持有时间。
   const events = decodeFrames(file);
   const docs = extractDocs(events, sessionId);
-  const insDoc = db.prepare('INSERT INTO docs(session, role, ts, text) VALUES(?,?,?,?)');
-  const insPost = db.prepare('INSERT OR IGNORE INTO postings(token, doc) VALUES(?,?)');
-  for (const d of docs) {
-    const info = insDoc.run(d.session, d.role, d.ts, d.text);
-    const docId = Number(info.lastInsertRowid);
-    const seen = new Set(tokenize(d.text));
-    for (const tok of seen) insPost.run(tok, docId);
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const oldDocs = db.prepare('SELECT id FROM docs WHERE session = ?').all(sessionId);
+    for (const row of oldDocs) db.prepare('DELETE FROM postings WHERE doc = ?').run(row.id);
+    db.prepare('DELETE FROM docs WHERE session = ?').run(sessionId);
+
+    const insDoc = db.prepare('INSERT INTO docs(session, role, ts, text) VALUES(?,?,?,?)');
+    const insPost = db.prepare('INSERT OR IGNORE INTO postings(token, doc) VALUES(?,?)');
+    for (const d of docs) {
+      const info = insDoc.run(d.session, d.role, d.ts, d.text);
+      const docId = Number(info.lastInsertRowid);
+      const seen = new Set(tokenize(d.text));
+      for (const tok of seen) insPost.run(tok, docId);
+    }
+    db.prepare('INSERT OR REPLACE INTO files(path, mtime, size, docs) VALUES(?,?,?,?)')
+      .run(file, Math.floor(st.mtimeMs), st.size, docs.length);
+    db.exec('COMMIT');
+    return docs.length;
+  } catch (err) {
+    try { db.exec('ROLLBACK'); } catch { /* ignore */ }
+    throw err;
   }
-  db.prepare('INSERT OR REPLACE INTO files(path, mtime, size, docs) VALUES(?,?,?,?)')
-    .run(file, Math.floor(st.mtimeMs), st.size, docs.length);
-  return docs.length;
 }
 
 function allSessionFiles() {
@@ -334,27 +411,63 @@ async function opSearch(cfg, args = {}) {
   } finally { db.close(); }
 }
 
-async function opReindex(cfg, args = {}) {
+// 2026-12-31：reindex 现在带进度/取消/分批（主线程只保存最新进度，worker 主动上报）。
+let REINDEX_STATE = { running: false, phase: 'idle', total: 0, done: 0, skipped: 0, failed: 0, docs: 0, redone: 0, elapsedMs: 0, current: '' };
+
+async function opReindex(cfg, args = {}, ctl = {}) {
   const maxFiles = Number.isFinite(args.maxFiles) ? Number(args.maxFiles) : 0;
+  const batchSize = Math.max(0, Math.floor(Number(args.batchSize) || 0)); // 0 = 不限
   const db = openDb();
   const started = Date.now();
+  const files = allSessionFiles();
+  const todo = maxFiles > 0 ? files.slice(0, maxFiles) : files;
+  const total = todo.length;
+  let docs = 0, done = 0, failed = 0, skipped = 0, redone = 0;
+  let cancelled = false;
+  let knownStmt = null;
+  try { knownStmt = db.prepare('SELECT mtime, size FROM files WHERE path = ?'); } catch { /* ignore */ }
+  const emit = (current = '') => {
+    try {
+      if (ctl.onProgress) ctl.onProgress({ total, done, skipped, failed, docs, redone, cancelled, phase: 'reindex', elapsedMs: Date.now() - started, current });
+    } catch { /* ignore */ }
+  };
+  emit();
   try {
-    const files = allSessionFiles();
-    const todo = maxFiles > 0 ? files.slice(0, maxFiles) : files;
-    let docs = 0, done = 0, failed = 0;
     for (const f of todo) {
-      try { docs += indexFile(db, f.file, f.sessionId); done++; }
-      catch { failed++; }
-      if (done % 50 === 0 && done > 0) { /* 只是让它可中断 */ }
+      if (ctl.isCancelled && ctl.isCancelled()) { cancelled = true; break; }
+      if (batchSize > 0 && redone >= batchSize) break;
+      try {
+        const st = fs.statSync(f.file);
+        const known = knownStmt ? knownStmt.get(f.file) : null;
+        if (known && known.mtime === Math.floor(st.mtimeMs) && known.size === st.size) {
+          skipped++;
+        } else {
+          docs += indexFile(db, f.file, f.sessionId);
+          redone++;
+        }
+      } catch { failed++; }
+      done++;
+      emit(f.sessionId || '');
+      await new Promise((r) => setImmediate(r)); // 让队列里的 cancel 消息能被处理
     }
-    const total = db.prepare('SELECT COUNT(*) AS n FROM docs').get().n;
+    const totalDocs = db.prepare('SELECT COUNT(*) AS n FROM docs').get().n;
     const postings = db.prepare('SELECT COUNT(*) AS n FROM postings').get().n;
+    emit('');
     return {
-      ok: true,
-      text: `索引完成：处理 ${done} 个会话（失败 ${failed}），新增/更新 ${docs} 条消息\n`
-        + `库里共 ${total} 条消息、${postings} 条倒排记录，用时 ${((Date.now() - started) / 1000).toFixed(1)}s`,
+      ok: true, cancelled, total, done, skipped, failed, docs, redone, remaining: total - done,
+      text: (cancelled ? '索引已取消' : (batchSize > 0 && done < total ? '本批完成' : '索引完成'))
+        + `：处理 ${done}/${total} 个会话（重做 ${redone}、未变 ${skipped}、失败 ${failed}），新增/更新 ${docs} 条消息\n`
+        + `库里共 ${totalDocs} 条消息、${postings} 条倒排记录，用时 ${((Date.now() - started) / 1000).toFixed(1)}s`,
     };
   } finally { db.close(); }
+}
+
+/** 主线程用的进度文案（search_reindex_status）。 */
+function reindexStatusText() {
+  const s = REINDEX_STATE || {};
+  if (!s.running) return '当前没有在跑的 reindex' + (s.total ? `（上次：${s.done}/${s.total}）` : '');
+  const pct = s.total ? Math.round((s.done / s.total) * 100) : 0;
+  return `reindex 进行中：${s.done}/${s.total}（${pct}%）重做 ${s.redone || 0}、未变 ${s.skipped || 0}、失败 ${s.failed || 0}；已用 ${Math.round((s.elapsedMs || 0) / 1000)}s；当前 ${s.current || '-'}`;
 }
 
 async function opStats() {
@@ -400,15 +513,37 @@ function buildToolDefinitions() {
     ),
     tool(
       'search_reindex',
-      'Build or refresh the conversation index (incremental: only files whose mtime/size changed are re-decoded). Run it once before searching.',
+      'Build or refresh the conversation index (incremental: only files whose mtime/size changed are re-decoded). Supports progress (search_reindex_status), cancel (search_reindex_cancel) and batches (batchSize).',
       {
         type: 'object',
         additionalProperties: false,
         properties: {
           maxFiles: { type: 'number', description: 'Only index the first N session files (debugging); omit for all.' },
+          batchSize: { type: 'number', description: '本批最多重做多少个「有变化」的会话文件（省略=不限）；到量即停，返回 remaining 可再调。' },
         },
       },
-      (a) => callSearchWorker('reindex', a),
+      async (a) => {
+        REINDEX_STATE = { running: true, phase: 'reindex', total: 0, done: 0, skipped: 0, failed: 0, docs: 0, redone: 0, elapsedMs: 0, current: '' };
+        try { return await callSearchWorker('reindex', a); }
+        finally { REINDEX_STATE = { ...REINDEX_STATE, running: false }; }
+      },
+    ),
+    tool(
+      'search_reindex_status',
+      'Show live reindex progress (running?, done/total, redone, skipped, failed, elapsed). Read-only, answered on the main thread.',
+      { type: 'object', additionalProperties: false, properties: {} },
+      async () => ({ ok: true, text: reindexStatusText(), ...REINDEX_STATE }),
+    ),
+    tool(
+      'search_reindex_cancel',
+      'Ask the running reindex to stop at the next file boundary (it cooperatively checks a cancel flag).',
+      { type: 'object', additionalProperties: false, properties: {} },
+      async () => {
+        const w = SEARCH_WORKER;
+        if (!w || !REINDEX_STATE.running) return { ok: true, text: '当前没有在跑的 reindex' };
+        w.postMessage({ op: 'cancel' });
+        return { ok: true, text: '已发出取消请求：当前文件处理完后停止' };
+      },
     ),
     tool(
       'search_stats',
@@ -428,6 +563,8 @@ export async function apply(ctx) {
 }
 /** worker 入口用；主线程 tool 走 callSearchWorker，不直接调同步重活。 */
 export const __ops = { search: opSearch, reindex: opReindex, stats: opStats };
+/** 测试用出口（2026-12-31 加，给 BPE 等价性/索引事务测试）。 */
+export const __test = { tokenize, mergePart, loadTokenizer, decodeFrames, allSessionFiles, indexFile, openDb, search };
 // ── 命令行冒烟测试：node index.js --smoke [N] ────────────────────────────────
 // 不用重启 DSH 就能验证"解码 + 分词 + 建索引 + 检索"这条链。
 if (isMainThread && process.argv[1] && process.argv[1].endsWith('index.js') && process.argv.includes('--smoke')) {
