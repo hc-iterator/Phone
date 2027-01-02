@@ -460,17 +460,26 @@ export function apply(ctx) {
   ctx.effect(() => ctx.webServer.register({
     kind: 'prefix',
     path: ROUTE,
-    handler: async (req, res) => {
-      // 与首页同一道鉴权门：浏览器页面能过，命令行裸请求过不了。
-      // 两个坑（都踩过，别再犯）：
-      //   1. 不能写 `ctx.connection` —— connection 未在 inject 里声明时，属性访问会抛；
-      //      一旦这个抛被 catch 吞掉，就等于**静默放行**。用 ctx.get() 取不抛。
-      //   2. 取不到鉴权服务时必须**默认拒绝**，不能默认通过。
+    // DSH 0.4：WebServer 的路由自带准入策略（默认就是 required）。写明 required，
+    // 让 webserver/authorize（Connection + connection:authentication）在进入 handler
+    // 前完成认证；认证通过的 Peer 作为第三个参数传入。
+    auth: 'required',
+    handler: async (req, res, peer) => {
+      // 鉴权有两代写法：
+      //   - DSH 0.3：Connection 暴露 authorizeIndex(req,res)，本插件自己过一道门。
+      //   - DSH 0.4：Connection 已没有 authorizeIndex，改由上面的路由准入完成；
+      //     Token 插件的 authorizeIndex 只负责首页/Cookie 兑换，不再是通用路由门。
+      // 仍用 ctx.get() 而不是 ctx.connection（未 inject 时属性访问会抛）；
+      // 取不到可用鉴权时必须拒绝，不能默认放行。
       let allowed = false;
       try {
         const conn = ctx.get ? ctx.get('connection') : undefined;
         if (conn && typeof conn.authorizeIndex === 'function') {
+          // 旧 Connection：保留原来的显式鉴权门，兼容 0.3。
           allowed = conn.authorizeIndex(req, res) === true;
+        } else {
+          // 新 Connection：只有 WebServer 按 auth:'required' 交来已认证 Peer 才放行。
+          allowed = peer !== undefined && peer !== null;
         }
       } catch {
         allowed = false;

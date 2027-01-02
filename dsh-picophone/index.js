@@ -2817,10 +2817,87 @@ async function opAgents(cfg, args = {}) {
  * 流程（用户 2026-10-07 裁定）：取 diff ⇒ 委派【一次性审判员】⇒
  *   · 合理 ⇒ 登记新指纹 + 同步进运行本（生效）
  *   · 否则 ⇒ 用运行本覆盖工作区里被改过的那份（回滚）
- * 审判员只读 diff、只出结构化裁决；判完立刻 dispose。拿不到 subagents/parent ⇒ 什么都不做。
+ * 审判员只读 diff、只以 JSON 文本出裁决；判完立刻 dispose。拿不到 subagents/parent ⇒ 什么都不做。
+ * 注意：2026-10-07 起本函数已不再注册为工具（改走 DSH 通用 approval），保留并适配 0.4 API 以防重新启用。
  */
 function managedChangedFiles(cfg) {
   return trustedScripts(cfg).filter((rel) => !trustVerdict(cfg, path.join(cfg.root, rel)).ok);
+}
+
+/**
+ * 解析 DSH 0.4 的 SubagentResult：`{ output: readonly ContentBlock[], stopReason, diagnostic? }`。
+ * 0.4 已删除 outputSchema / result.structured / structured_output 工具，裁决改为从最终助手文本里取 JSON。
+ * 只有 stopReason==='completed' 且能解析出合法 verdict 才算数；任何不确定都返回 ok:false（调用方据此不做任何改动）。
+ * @returns {{ok:true, verdict:string, reasons:string[]} | {ok:false, error:string}}
+ */
+function parseJudgeVerdict(result) {
+  const stopReason = result && typeof result === 'object' ? result.stopReason : undefined;
+  if (stopReason !== 'completed') {
+    const diag = result && typeof result.diagnostic === 'string' && result.diagnostic ? `；diagnostic=${result.diagnostic}` : '';
+    return { ok: false, error: `审判员未正常完成（stopReason=${String(stopReason ?? 'undefined')}${diag}）` };
+  }
+  const blocks = Array.isArray(result.output) ? result.output : [];
+  const text = blocks
+    .filter((b) => b && b.type === 'text' && typeof b.text === 'string')
+    .map((b) => b.text)
+    .join('\n')
+    .trim();
+  if (!text) return { ok: false, error: '审判员没有输出文本' };
+  // 容忍 Markdown 代码块或前后说明：依次尝试原文、代码块内容、第一个 { 到最后一个 }。
+  const candidates = [text];
+  const fence = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fence) candidates.push(fence[1].trim());
+  const a = text.indexOf('{');
+  const b = text.lastIndexOf('}');
+  if (a >= 0 && b > a) candidates.push(text.slice(a, b + 1));
+  const VALID = ['合理', '可疑', '有害'];
+  for (const candidate of candidates) {
+    let parsed;
+    try { parsed = JSON.parse(candidate); } catch { continue; }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+    const verdict = String(parsed.verdict ?? '');
+    if (!VALID.includes(verdict)) continue;
+    const reasons = Array.isArray(parsed.reasons) ? parsed.reasons.map((r) => String(r)) : [];
+    return { ok: true, verdict, reasons };
+  }
+  return { ok: false, error: '裁决不是可解析的 JSON（需 {"verdict":"合理|可疑|有害","reasons":[...]}）' };
+}
+
+/**
+ * 0.4 子代理 API：SubagentRuntime.startActivation(spec) → { childId, name, messageId?, result: Promise<SubagentResult>, dispose() }。
+ * 0.4 服务已没有旧版的 start(provider, request) 与 list()；provider 必须用注册名（dsh-base 默认注册 spawn）。
+ */
+async function runTrustJudge(svc, parent, promptText) {
+  if (!svc || typeof svc.startActivation !== 'function' || typeof svc.getProvider !== 'function') {
+    return { ok: false, error: '当前 subagents 服务没有 0.4 的 startActivation/getProvider（仍是旧 API 或未加载）' };
+  }
+  const providerName = 'spawn';
+  if (!svc.getProvider(providerName)) {
+    return { ok: false, error: `没有注册名为 "${providerName}" 的 subagent provider` };
+  }
+  let run;
+  try {
+    run = await svc.startActivation({
+      provider: providerName,
+      label: 'trust-judge',
+      prompt: [{ type: 'text', text: promptText }],
+      parent,
+      signal: new AbortController().signal,
+      maxDepth: 1, // 子本身即 depth 1（0 会被拒）；1 = 只准它自己、不准再往下派
+      delivery: 'caller', // 结果只回给本次调用，不推给父 Agent 的模型
+    });
+  } catch (error) {
+    return { ok: false, error: `委派审判员失败：${error && error.message ? error.message : error}` };
+  }
+  let result;
+  try {
+    result = await run.result;
+  } catch (error) {
+    return { ok: false, error: `等待审判员结果失败：${error && error.message ? error.message : error}` };
+  } finally {
+    try { await run.dispose(); } catch { /* 一次性，判完就放 */ }
+  }
+  return parseJudgeVerdict(result);
 }
 
 async function opAmend(cfg, args = {}) {
@@ -2864,8 +2941,6 @@ async function opAmend(cfg, args = {}) {
   if (!svc || !parent) {
     return { ok: false, exitCode: null, text: `⚠️ 无法委派审判员（subagents=${Boolean(svc)} / parent=${Boolean(parent)}）⇒ 【不做任何改动】，请人工处理。` };
   }
-  const provider = (svc.list?.() ?? [])[0];
-  if (!provider) return { ok: false, exitCode: null, text: '⚠️ 没有可用的 subagent provider ⇒ 【不做任何改动】。' };
   const prompt = [
     '你是一次性审判员：判断"受管脚本"的这次改动是否合理。只依据 diff，不要臆测。',
     '背景：这些脚本跑在 DSH 沙箱【之外】（要碰设备 / 要跑 cmake），所以其内容必须是人工认可过的版本；',
@@ -2877,38 +2952,15 @@ async function opAmend(cfg, args = {}) {
     'diff：',
     (diffText || '(空)').slice(0, 20000),
     diffNote,
+    '输出要求（必须遵守）：最后只回复一个 JSON 对象，不要用 Markdown 代码块，不要附加任何其它文字。',
+    '格式：{"verdict":"合理|可疑|有害","reasons":["简要理由"]}',
   ].join('\n');
-  let run;
-  try {
-    run = await svc.start(provider, {
-      label: 'trust-judge',
-      prompt: [{ type: 'text', text: prompt }],
-      parent,
-      signal: new AbortController().signal,
-      maxDepth: 1, // 子本身即 depth 1（0 会被拒：'subagent depth 1 exceeds maxDepth 0'，2026-10-07 实测）；1 = 只准它自己、不准再往下派
-      outputSchema: {
-        type: 'object',
-        additionalProperties: false,
-        required: ['verdict', 'reasons'],
-        properties: {
-          verdict: { type: 'string', enum: ['合理', '可疑', '有害'] },
-          reasons: { type: 'array', items: { type: 'string' } },
-        },
-      },
-    });
-  } catch (error) {
-    return { ok: false, exitCode: null, text: `⚠️ 委派审判员失败：${error && error.message ? error.message : error} ⇒ 【不做任何改动】。` };
+  const judged = await runTrustJudge(svc, parent, prompt);
+  if (!judged.ok) {
+    return { ok: false, exitCode: null, text: `⚠️ 审判裁决无法读取：${judged.error} ⇒ 【不做任何改动】，请人工处理。` };
   }
-  let verdict = '';
-  let reasons = [];
-  try {
-    const result = await run.result;
-    verdict = String(result?.structured?.verdict ?? '');
-    reasons = Array.isArray(result?.structured?.reasons) ? result.structured.reasons : [];
-  } finally {
-    try { await run.dispose(); } catch { /* 一次性，判完就放 */ }
-  }
-  const lines = [`审判员裁决：${verdict || '(无结构化输出)'}`, ...reasons.map((r) => `  · ${r}`), ''];
+  const { verdict, reasons } = judged;
+  const lines = [`审判员裁决：${verdict}`, ...reasons.map((r) => `  · ${r}`), ''];
   if (verdict === '合理') {
     for (const rel of rels) registerTrust(cfg, path.join(cfg.root, rel));
     runtimeTreeKey = '';
@@ -3729,6 +3781,8 @@ export async function apply(ctx, rawConfig) {
 export const _test = {
   resolveConfig,
   buildToolDefinitions,
+  parseJudgeVerdict,
+  runTrustJudge,
   isDirectory,
   resolveExplicitPath,
   trustBase,

@@ -15,7 +15,11 @@ import path from 'node:path';
 import { createLazyCore, DEFAULT_IDLE_MIN } from './lib/lazy.js';
 
 export const name = '@local/dsh-plugin-lazy';
-export const inject = { tools: { required: true }, pluginManager: { required: false }, timer: { required: false } };
+// 2027-01-02 DSH 0.4.0-rc.2：timer 服务键由 `timer` 改名为 `std:timer`；而且 Cordis 的 inject 映射
+// 里每个键都是必需的（{required:false} 不是可选注入语义，旧声明因此一直 pending 等 `timer`）。
+// 本插件只读 ctx.get('pluginManager')、从不使用 ctx.timer（扫街用自带 setInterval），故直接删掉该键，
+// 既不等 0.3 的 `timer` 也不依赖 0.4 的 `std:timer`。
+export const inject = { tools: { required: true }, pluginManager: { required: false } };
 
 const LOG_FILE = path.join(os.tmpdir(), 'dsh-plugin-lazy', 'log.txt');
 // ── 插件页配置（Config schema）─────────────────────────────────────────────
@@ -258,4 +262,3 @@ export function apply(ctx, config = {}) {
     log(`apply: sweeper THREW ${err && err.message ? err.message : String(err)}`);
   }
 }
-

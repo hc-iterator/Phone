@@ -5,7 +5,7 @@
   "type": "module",
   "description": "Manage the ClawsGO cloud host and its DSH from local DSH: status, connect, rebuild, up.sh and door entry.",
   "engines": {
-    "dsh": "^0.3.0-rc.2"
+    "dsh": ">=0.3.0-rc.2 <0.5"
   },
   "exports": {
     ".": "./index.js",

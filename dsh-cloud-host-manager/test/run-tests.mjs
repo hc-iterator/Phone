@@ -125,7 +125,8 @@ test('manifest, metadata and tool registration', async () => {
   const pkg = JSON.parse(await fs.readFile(new URL('../package.json', import.meta.url), 'utf8'));
   assert.equal(pkg.name, '@local/dsh-cloud-host-manager');
   assert.equal(pkg.version, '0.1.1');
-  assert.equal(pkg.engines.dsh, '^0.3.0-rc.2');
+  // 2027-01-02 DSH 0.4.0-rc.2：兼容范围放宽到 <0.5（0.4 的 tool 契约 output:{schema,render} 本来就用对了）
+  assert.equal(pkg.engines.dsh, '>=0.3.0-rc.2 <0.5');
   assert.equal(pkg.dsh.bundle.patch, './cordis.patch.yml');
   for (const f of ['../locale/zh.json', '../locale/en.json', '../icon.svg', '../docs/DETAIL.md']) {
     assert.ok((await fs.readFile(new URL(f, import.meta.url), 'utf8')).length > 10);

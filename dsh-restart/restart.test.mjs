@@ -4,7 +4,7 @@ let __total = 0;
 const test = (name, fn) => { __total += 1; return __nodeTest(name, async (...a) => { const r = await fn(...a); __pass += 1; return r; }); };
 process.on('exit', () => { console.log(`\nRESULT: ${__pass}/${__total} passed`); });
 import assert from 'node:assert/strict';
-import { newState, recordVote, tick, canCommit, pendingTargets } from './index.js';
+import { newState, recordVote, tick, canCommit, pendingTargets, degradeIfStuck } from './index.js';
 
 const T0 = Date.parse('2026-10-31T04:00:00.000Z');
 
@@ -116,4 +116,32 @@ test('phase=approved 但还有未表决者 ⇒ 拒绝，并列出未决 id', () 
   assert.equal(done.phase, 'approved');
   assert.equal(pendingTargets(done).length, 0);
   assert.equal(canCommit(done).ok, true);
+});
+
+// 2027-01-02（DSH 0.4.0-rc.2 回归）：降级批准记下的 nonResponders 不能再算未决。
+test('降级批准：nonResponders 被豁免，canCommit 放行；仍活着的未投者不被豁免', () => {
+  const s = fresh(['session-a', 'session-b', 'session-c']);
+  const voted = recordVote(s, 'session-a', 'allow').state;
+  const at = T0 + 3 * 60_000;
+
+  // b 还活着（慢），c 确实投不了票 ⇒ 可以降级，但 b 不算 nonResponders，仍须等它的票
+  const stillSlow = degradeIfStuck(voted, at, (sid) => sid !== 'session-c');
+  assert.equal(stillSlow.degraded, true);
+  assert.deepEqual(stillSlow.state.nonResponders, ['session-c']);
+  assert.deepEqual(pendingTargets(stillSlow.state), ['session-b']);
+  assert.equal(canCommit(stillSlow.state, undefined, at + 1000).ok, false);
+
+  // b、c 都投不了票 ⇒ 降级为 approved，两者进 nonResponders
+  const down = degradeIfStuck(voted, at, (sid) => sid === 'session-a');
+  assert.equal(down.degraded, true);
+  assert.deepEqual(down.state.nonResponders, ['session-b', 'session-c']);
+  assert.equal(down.state.phase, 'approved');
+  assert.deepEqual(pendingTargets(down.state), []);
+  assert.equal(canCommit(down.state, undefined, at + 1000).ok, true);
+
+  // 没有 nonResponders 的 approved（状态被外部改坏）仍然拒绝提交
+  const forced = { ...voted, phase: 'approved', approvedAt: new Date(at).toISOString() };
+  assert.equal(canCommit(forced, undefined, at + 1000).ok, false);
+  // 收集阶段的 nonResponders 字段不赋予豁免权（仅防御性）
+  assert.deepEqual(pendingTargets({ ...voted, nonResponders: ['session-b', 'session-c'] }), ['session-b', 'session-c']);
 });

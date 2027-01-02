@@ -262,10 +262,19 @@ export function canCommit(state, token, now = Date.now()) {
   return { ok: true };
 }
 
-/** 未表决者。 */
+/**
+ * 未表决者。
+ * 2027-01-02 DSH 0.4.0-rc.2 修复：降级批准时 degradeIfStuck() 把「确实投不了票」的会话记在
+ * state.nonResponders 并直接把 phase 置为 approved；它们不可能再补票，不能再算未决，
+ * 否则 canCommit() 会被永远卡住（救火队当时只能手工补票）。只在非 collecting 阶段豁免。
+ */
 export function pendingTargets(state) {
   if (!state) return [];
-  return state.targets.filter((t) => !state.votes[t]);
+  const targets = Array.isArray(state.targets) ? state.targets : [];
+  const exempt = state.phase === 'collecting'
+    ? null
+    : new Set(Array.isArray(state.nonResponders) ? state.nonResponders : []);
+  return targets.filter((t) => !state.votes[t] && !(exempt && exempt.has(t)));
 }
 
 // ── 落盘 ────────────────────────────────────────────────────────────────
@@ -1004,7 +1013,6 @@ export function apply(ctx) {
     });
   } catch (e) { log('inject commands failed: ' + (e && e.message)); }
 }
-
 
 
 
